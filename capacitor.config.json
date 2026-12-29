@@ -1,0 +1,6 @@
+{
+  "appId": "br.com.meuestoque.app",
+  "appName": "Meu Estoque",
+  "webDir": "dist",
+  "android": { "adjustMarginsForEdgeToEdge": "auto" }
+}
