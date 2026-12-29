@@ -40,6 +40,9 @@ import {
   Upload,
   Link2
 } from 'lucide-react';
+import { Capacitor, CapacitorHttp } from '@capacitor/core';
+import { Filesystem, Directory, Encoding } from '@capacitor/filesystem';
+import { Share } from '@capacitor/share';
 
 // --- CONFIGURAÇÕES E CONSTANTES ---
 const STORAGE_KEY = 'estoque_domestico_v6';
@@ -183,6 +186,44 @@ const getOpenedPackageStatus = (openedExpirationDate) => {
     return { label: days === 0 ? 'Vence hoje' : `Vence em ${days}d`, badgeClass: 'bg-amber-100 text-amber-800 border-amber-200', textClass: 'text-amber-700', days };
   }
   return { label: `Em ${days}d`, badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200', textClass: 'text-emerald-700', days };
+};
+
+// --- GOOGLE DRIVE ---
+// No app instalado, o CapacitorHttp faz o pedido pelo Android, sem o bloqueio de CORS do navegador.
+const httpGetText = async (url) => {
+  const res = await CapacitorHttp.get({ url, responseType: 'text' });
+  if (res.status === 401 || res.status === 403) throw new Error('Sem permissão: confira o compartilhamento no Drive.');
+  if (res.status === 404) throw new Error('Arquivo ou pasta não encontrado.');
+  if (res.status >= 400) throw new Error(`O link respondeu com erro ${res.status}.`);
+  return typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
+};
+
+const driveDownloadUrl = (id) =>
+  `https://drive.usercontent.google.com/download?id=${id}&export=download&confirm=t&t=${Date.now()}`;
+
+// Em uma pasta pública, escolhe o .json com o nome mais recente (o nome traz data e hora).
+const findLatestInFolder = async (folderId) => {
+  const html = await httpGetText(`https://drive.google.com/embeddedfolderview?id=${folderId}&t=${Date.now()}`);
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  const files = Array.from(doc.querySelectorAll('.flip-entry'))
+    .map((el) => ({
+      id: el.id.replace('entry-', ''),
+      name: el.querySelector('.flip-entry-title')?.textContent.trim() || '',
+    }))
+    .filter((f) => /\.json$/i.test(f.name));
+  const ours = files.filter((f) => f.name.startsWith('estoque-domestico'));
+  const base = (f) => f.name.replace(/\.json$/i, '');
+  const latest = (ours.length ? ours : files).sort((a, b) => base(b).localeCompare(base(a)))[0];
+  if (!latest) throw new Error('Nenhum .json visível na pasta. Ela está pública?');
+  return latest;
+};
+
+const resolveSyncUrl = async (link) => {
+  const folder = link.match(/drive\.google\.com\/.*folders\/([\w-]+)/);
+  if (folder) return driveDownloadUrl((await findLatestInFolder(folder[1])).id);
+  const file = link.match(/drive\.google\.com\/(?:file\/d\/|.*[?&]id=)([\w-]+)/);
+  if (file) return driveDownloadUrl(file[1]);
+  return `${link}${link.includes('?') ? '&' : '?'}t=${Date.now()}`;
 };
 
 // --- COMPONENTE PRINCIPAL ---
@@ -374,15 +415,35 @@ export default function App() {
     }
   };
 
-  // Baixar arquivo .json
-  const handleDownloadJson = () => {
+  // Salvar arquivo .json (no celular abre o menu de compartilhar, onde aparece o Drive)
+  const handleDownloadJson = async () => {
     const payload = jsonText || buildExportPayload();
     if (!jsonText) setJsonText(payload);
-    const blob = new Blob([payload], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
+    const now = new Date();
+    const time = now.toTimeString().slice(0, 8).replace(/:/g, '');
+    const fileName = `estoque-domestico-${toLocalISO(now)}-${time}.json`;
+
+    if (Capacitor.isNativePlatform()) {
+      try {
+        const { uri } = await Filesystem.writeFile({
+          path: fileName,
+          data: payload,
+          directory: Directory.Cache,
+          encoding: Encoding.UTF8,
+        });
+        await Share.share({ title: fileName, files: [uri] });
+      } catch (error) {
+        if (!/cancel/i.test(error?.message || '')) {
+          showToast('Não foi possível salvar o arquivo.', 'error');
+        }
+      }
+      return;
+    }
+
+    const url = URL.createObjectURL(new Blob([payload], { type: 'application/json' }));
     const a = document.createElement('a');
     a.href = url;
-    a.download = `estoque-domestico-${toLocalISO(new Date())}.json`;
+    a.download = fileName;
     a.click();
     URL.revokeObjectURL(url);
     showToast('Arquivo .json baixado!');
@@ -428,22 +489,21 @@ export default function App() {
     }
     setIsSyncing(true);
     try {
-      const separator = targetUrl.includes('?') ? '&' : '?';
-      const response = await fetch(`${targetUrl}${separator}t=${Date.now()}`, {
-        cache: 'no-store',
-      });
-      if (!response.ok) throw new Error('Falha ao acessar o link');
-      const data = await response.json();
-      setJsonText(JSON.stringify(data, null, 2));
-      applyImportedPayload(data);
-      if (!silent) showToast('Sincronizado com o link JSON!');
-    } catch {
-      if (!silent) {
-        showToast(
-          'Não foi possível ler o link. Verifique se é público e permite CORS.',
-          'error'
-        );
+      const text = await httpGetText(await resolveSyncUrl(targetUrl));
+      if (text.trimStart().startsWith('<')) {
+        throw new Error('O link abriu uma página, não o JSON. Confira o compartilhamento.');
       }
+      let data;
+      try {
+        data = JSON.parse(text);
+      } catch {
+        throw new Error('O arquivo não é um JSON válido.');
+      }
+      applyImportedPayload(data);
+      setJsonText(JSON.stringify(data, null, 2));
+      if (!silent) showToast('Sincronizado com o Drive!');
+    } catch (error) {
+      if (!silent) showToast(error.message || 'Não foi possível ler o link.', 'error');
     } finally {
       setIsSyncing(false);
     }
@@ -1487,7 +1547,7 @@ export default function App() {
               ) : (
                 <Check className="w-4 h-4 text-emerald-400 shrink-0" />
               )}
-              <span className="truncate">{toast.message}</span>
+              <span>{toast.message}</span>
             </div>
           </div>
         )}
@@ -2163,13 +2223,13 @@ export default function App() {
                 <div className="p-3.5 rounded-2xl bg-teal-50/60 border border-teal-200/80 space-y-2.5">
                   <label className="flex items-center gap-1.5 text-xs font-bold text-teal-900">
                     <Link2 className="w-4 h-4 text-teal-700" />
-                    Link direto do arquivo JSON (Drive / Nuvem)
+                    Link da pasta ou do arquivo no Drive
                   </label>
                   <input
                     type="url"
                     value={syncUrl}
                     onChange={(e) => setSyncUrl(e.target.value)}
-                    placeholder="https://.../estoque.json"
+                    placeholder="https://drive.google.com/drive/folders/..."
                     className="w-full px-3 py-2 rounded-xl border border-teal-200 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-teal-500/30 focus:border-teal-600"
                   />
                   <div className="flex items-center justify-between gap-2">
@@ -2233,7 +2293,7 @@ export default function App() {
                       onClick={handleDownloadJson}
                       className="py-2.5 rounded-xl text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 flex items-center justify-center gap-1.5"
                     >
-                      <Download className="w-3.5 h-3.5" /> Baixar .json
+                      <Download className="w-3.5 h-3.5" /> Salvar .json
                     </button>
                   </div>
                   <div className="grid grid-cols-2 gap-2">
