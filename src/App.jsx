@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Home,
   Package,
@@ -90,10 +90,37 @@ const getCategoryIcon = (cat) => ICON_MAP[cat?.iconKey] || MapPin;
 const UNITS = ['un', 'kg', 'g', 'L', 'ml', 'pct', 'cx', 'rolo', 'frasco', 'lata'];
 
 // Função auxiliar para gerar datas relativas ao dia de hoje (YYYY-MM-DD)
+const toLocalISO = (date) =>
+  `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+
 const getRelativeDate = (daysOffset) => {
   const date = new Date();
   date.setDate(date.getDate() + daysOffset);
-  return date.toISOString().split('T')[0];
+  return toLocalISO(date);
+};
+
+const round2 = (n) => Math.round(n * 100) / 100;
+
+// Soma ou retira quantidade dos lotes. Na retirada: primeiro os abertos, depois o que vence antes.
+const adjustBatches = (batches, delta) => {
+  const list = batches.map((b) => ({ ...b, quantity: Number(b.quantity) }));
+  if (delta > 0) {
+    const target = [...list].reverse().find((b) => !b.isOpened);
+    if (target) target.quantity = round2(target.quantity + delta);
+    else list.push({ id: `${Date.now()}`, quantity: round2(delta), expiryDate: '', isOpened: false, openedExpirationDate: '' });
+    return list;
+  }
+  let remaining = -delta;
+  const order = [...list].sort(
+    (a, b) => Number(b.isOpened) - Number(a.isOpened) || (a.expiryDate || '9999').localeCompare(b.expiryDate || '9999')
+  );
+  for (const batch of order) {
+    const used = Math.min(batch.quantity, remaining);
+    batch.quantity = round2(batch.quantity - used);
+    remaining = round2(remaining - used);
+    if (remaining <= 0) break;
+  }
+  return list.filter((b) => b.quantity > 0);
 };
 
 // Dados iniciais de exemplo para teste imediato
@@ -207,6 +234,7 @@ export default function App() {
 
   // Estado de confirmação de exclusão (sem usar window.confirm)
   const [deleteConfirmId, setDeleteConfirmId] = useState(null);
+  const [isResetConfirmOpen, setIsResetConfirmOpen] = useState(false);
 
   // Estado para o modal de confirmação de compra na aba Compras
   const [purchaseItem, setPurchaseItem] = useState(null);
@@ -317,8 +345,13 @@ export default function App() {
     if (!data || typeof data !== 'object') {
       throw new Error('Formato JSON inválido.');
     }
-    if (Array.isArray(data.categories)) setCategories(data.categories);
-    if (Array.isArray(data.items)) setItems(data.items);
+    const validItems = (list) => list.every((i) => i && i.id && typeof i.name === 'string');
+    const validCats = (list) => list.length > 0 && list.every((c) => c && c.id && c.label);
+    if (!Array.isArray(data.items) || !validItems(data.items)) {
+      throw new Error('Lista de itens inválida.');
+    }
+    if (Array.isArray(data.categories) && validCats(data.categories)) setCategories(data.categories);
+    setItems(data.items);
     if (Array.isArray(data.manualShoppingIds)) setManualShoppingIds(data.manualShoppingIds);
     setLastSyncedAt(new Date().toLocaleTimeString('pt-BR'));
   };
@@ -349,7 +382,7 @@ export default function App() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `estoque-domestico-${new Date().toISOString().split('T')[0]}.json`;
+    a.download = `estoque-domestico-${toLocalISO(new Date())}.json`;
     a.click();
     URL.revokeObjectURL(url);
     showToast('Arquivo .json baixado!');
@@ -438,6 +471,7 @@ export default function App() {
         ...item,
         batches: [],
         quantity: 0,
+        expiryDate: '',
         hasOpenedPackage: false,
         openedExpirationDate: '',
       };
@@ -462,7 +496,7 @@ export default function App() {
       ...item,
       batches,
       quantity: totalQty,
-      expiryDate: validDates[0] || item.expiryDate || '',
+      expiryDate: validDates[0] || '',
       hasOpenedPackage: openedBatches.length > 0,
       openedExpirationDate: openedDates[0] || '',
     };
@@ -568,9 +602,11 @@ export default function App() {
   };
 
   // Exibir notificação rápida (Snackbar estilo Material Design)
+  const toastTimer = useRef(null);
   const showToast = (message, type = 'success') => {
     setToast({ message, type });
-    setTimeout(() => setToast(null), 2800);
+    clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast(null), 2800);
   };
 
   // --- CÁLCULOS E MÉTRICAS ---
@@ -611,7 +647,7 @@ export default function App() {
       items
         .filter((item) => {
           const days = getDaysUntilExpiry(item.expiryDate);
-          return days !== null && days <= 10;
+          return Number(item.quantity) > 0 && days !== null && days <= 10;
         })
         .sort((a, b) => getDaysUntilExpiry(a.expiryDate) - getDaysUntilExpiry(b.expiryDate)),
     [items]
@@ -620,7 +656,7 @@ export default function App() {
   const openedPackageItems = useMemo(
     () =>
       items
-        .filter((item) => item.hasOpenedPackage)
+        .filter((item) => item.hasOpenedPackage && Number(item.quantity) > 0)
         .sort((a, b) => {
           const daysA = getDaysUntilExpiry(a.openedExpirationDate);
           const daysB = getDaysUntilExpiry(b.openedExpirationDate);
@@ -635,7 +671,7 @@ export default function App() {
     return items.filter((item) => {
       const matchesCat =
         selectedCategory === 'todos' ||
-        (selectedCategory === 'abertos' ? item.hasOpenedPackage : item.category === selectedCategory);
+        (selectedCategory === 'abertos' ? item.hasOpenedPackage && Number(item.quantity) > 0 : item.category === selectedCategory);
       const matchesSearch = item.name.toLowerCase().includes(searchQuery.toLowerCase().trim());
       return matchesCat && matchesSearch;
     });
@@ -692,7 +728,30 @@ export default function App() {
 
     if (editingItem) {
       setItems((prev) =>
-        prev.map((it) => (it.id === editingItem.id ? { ...it, ...sanitizedItem } : it))
+        prev.map((it) => {
+          if (it.id !== editingItem.id) return it;
+          const updated = { ...it, ...sanitizedItem };
+          if (!it.batches?.length) return updated;
+          let batches = it.batches;
+          if (sanitizedItem.expiryDate !== (it.expiryDate || '')) {
+            batches = batches.map((b) =>
+              (b.expiryDate || '') === (it.expiryDate || '') ? { ...b, expiryDate: sanitizedItem.expiryDate } : b
+            );
+          }
+          const delta = round2(sanitizedItem.quantity - Number(it.quantity));
+          if (delta !== 0) batches = adjustBatches(batches, delta);
+          if (!sanitizedItem.hasOpenedPackage) {
+            batches = batches.map((b) => ({ ...b, isOpened: false, openedExpirationDate: '' }));
+          } else {
+            const hadOpened = batches.some((b) => b.isOpened);
+            batches = batches.map((b, i) =>
+              b.isOpened || (!hadOpened && i === 0)
+                ? { ...b, isOpened: true, openedExpirationDate: sanitizedItem.openedExpirationDate }
+                : b
+            );
+          }
+          return syncItemFromBatches(updated, batches);
+        })
       );
       showToast('Item atualizado com sucesso!');
     } else {
@@ -711,8 +770,7 @@ export default function App() {
       prev.map((item) => {
         if (item.id !== id) return item;
         const step = item.unit === 'kg' || item.unit === 'L' ? (delta > 0 ? 0.5 : -0.5) : delta;
-        const newQty = Math.max(0, Math.round((Number(item.quantity) + step) * 100) / 100);
-        return { ...item, quantity: newQty };
+        return syncItemFromBatches(item, adjustBatches(getItemBatches(item), step));
       })
     );
   };
@@ -720,6 +778,7 @@ export default function App() {
   const handleDeleteItem = (id) => {
     setItems((prev) => prev.filter((item) => item.id !== id));
     setManualShoppingIds((prev) => prev.filter((mId) => mId !== id));
+    setRecentPurchases((prev) => prev.filter((r) => r.itemId !== id));
     setDeleteConfirmId(null);
     showToast('Item removido do estoque.');
   };
@@ -761,33 +820,25 @@ export default function App() {
       return;
     }
 
-    const previousSnapshot = {
-      quantity: purchaseItem.quantity,
-      expiryDate: purchaseItem.expiryDate || '',
-      hasOpenedPackage: Boolean(purchaseItem.hasOpenedPackage),
-      openedExpirationDate: purchaseItem.openedExpirationDate || '',
-    };
-
+    const batchId = `compra-${Date.now()}`;
     setItems((prev) =>
-      prev.map((it) => {
-        if (it.id !== purchaseItem.id) return it;
-        const newQty = Math.round((Number(it.quantity) + boughtQty) * 100) / 100;
-        return {
-          ...it,
-          quantity: newQty,
-          expiryDate: purchaseForm.expiryDate ? purchaseForm.expiryDate : it.expiryDate,
-        };
-      })
+      prev.map((it) =>
+        it.id === purchaseItem.id
+          ? syncItemFromBatches(it, [
+              ...getItemBatches(it),
+              { id: batchId, quantity: boughtQty, expiryDate: purchaseForm.expiryDate, isOpened: false, openedExpirationDate: '' },
+            ])
+          : it
+      )
     );
 
     const record = {
-      recordId: Date.now().toString(),
+      recordId: batchId,
       itemId: purchaseItem.id,
       name: purchaseItem.name,
       unit: purchaseItem.unit,
       boughtQty,
       expiryDate: purchaseForm.expiryDate,
-      previousSnapshot,
     };
 
     setRecentPurchases((prev) => [record, ...prev]);
@@ -799,23 +850,24 @@ export default function App() {
 
   const handleUndoPurchase = (record) => {
     setItems((prev) =>
-      prev.map((it) =>
-        it.id === record.itemId
-          ? {
-              ...it,
-              quantity: record.previousSnapshot.quantity,
-              expiryDate: record.previousSnapshot.expiryDate,
-              hasOpenedPackage: record.previousSnapshot.hasOpenedPackage,
-              openedExpirationDate: record.previousSnapshot.openedExpirationDate,
-            }
-          : it
-      )
+      prev.map((it) => {
+        if (it.id !== record.itemId) return it;
+        const batches = getItemBatches(it);
+        const bought = batches.find((b) => b.id === record.recordId);
+        return syncItemFromBatches(
+          it,
+          bought ? batches.filter((b) => b !== bought) : adjustBatches(batches, -record.boughtQty)
+        );
+      })
     );
     setRecentPurchases((prev) => prev.filter((r) => r.recordId !== record.recordId));
     showToast(`Compra de "${record.name}" desfeita.`);
   };
 
   const handleResetDemoData = () => {
+    setManualShoppingIds([]);
+    setRecentPurchases([]);
+    setIsResetConfirmOpen(false);
     setCategories(INITIAL_CATEGORIES);
     setItems(INITIAL_ITEMS);
     showToast('Dados de exemplo restaurados!');
@@ -896,7 +948,7 @@ export default function App() {
                 <Cloud className="w-4 h-4" />
               </button>
               <button
-                onClick={handleResetDemoData}
+                onClick={() => setIsResetConfirmOpen(true)}
                 title="Restaurar dados de exemplo"
                 className="p-2.5 rounded-full bg-white text-slate-500 hover:text-teal-700 hover:bg-teal-50 border border-slate-200/80 transition-colors active:scale-95"
               >
@@ -1430,7 +1482,11 @@ export default function App() {
                 toast.type === 'error' ? 'bg-rose-600' : 'bg-slate-900'
               }`}
             >
-              <Check className="w-4 h-4 text-emerald-400 shrink-0" />
+              {toast.type === 'error' ? (
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+              ) : (
+                <Check className="w-4 h-4 text-emerald-400 shrink-0" />
+              )}
               <span className="truncate">{toast.message}</span>
             </div>
           </div>
@@ -1935,6 +1991,149 @@ export default function App() {
                   ))}
                 </div>
               )}
+            </div>
+          </div>
+        )}
+
+        {/* CONFIRMAÇÕES: EXCLUIR ITEM / RESTAURAR EXEMPLO */}
+        {(deleteConfirmId || isResetConfirmOpen) && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-6 bg-slate-900/50">
+            <div role="alertdialog" className="w-full max-w-xs bg-white rounded-3xl p-5 shadow-2xl">
+              <h2 className="text-lg font-bold text-slate-900">
+                {deleteConfirmId ? 'Excluir item?' : 'Restaurar exemplo?'}
+              </h2>
+              <p className="text-sm text-slate-600 mt-2">
+                {deleteConfirmId
+                  ? `"${items.find((i) => i.id === deleteConfirmId)?.name}" será removido do estoque.`
+                  : 'Todos os seus itens e locais serão substituídos pelos dados de exemplo.'}
+              </p>
+              <div className="flex gap-2.5 mt-5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDeleteConfirmId(null);
+                    setIsResetConfirmOpen(false);
+                  }}
+                  className="flex-1 py-3 rounded-xl font-bold text-sm text-slate-600 bg-slate-100"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => (deleteConfirmId ? handleDeleteItem(deleteConfirmId) : handleResetDemoData())}
+                  className="flex-1 py-3 rounded-xl font-bold text-sm text-white bg-rose-600"
+                >
+                  {deleteConfirmId ? 'Excluir' : 'Restaurar'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* MODAL DE LOTES DO PRODUTO */}
+        {selectedProduct && (
+          <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50">
+            <div className="w-full max-w-md bg-white rounded-t-3xl sm:rounded-3xl p-5 shadow-2xl max-h-[90vh] overflow-y-auto">
+              <div className="flex items-start justify-between mb-4">
+                <div className="min-w-0 pr-2">
+                  <h2 className="text-lg font-bold text-slate-900 truncate">{selectedProduct.name}</h2>
+                  <p className="text-xs text-slate-500">
+                    Total: {selectedProduct.quantity} {selectedProduct.unit}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedProductId(null)}
+                  aria-label="Fechar"
+                  className="p-2 rounded-full bg-slate-100 text-slate-500 shrink-0"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="space-y-3">
+                {getItemBatches(selectedProduct).length === 0 && (
+                  <p className="text-sm text-slate-500 text-center py-3">Nenhum lote em estoque.</p>
+                )}
+                {getItemBatches(selectedProduct).map((batch, index) => (
+                  <div key={batch.id} className="p-3 rounded-2xl border border-slate-200 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <p className="text-sm font-bold text-slate-800">
+                        Lote {index + 1}: {batch.quantity} {selectedProduct.unit}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveBatch(batch.id)}
+                        aria-label="Remover lote"
+                        className="p-2 rounded-xl text-slate-400 hover:text-rose-600"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                    <label className="block text-xs font-bold text-slate-600">
+                      Validade
+                      <input
+                        type="date"
+                        value={batch.expiryDate || ''}
+                        onChange={(e) => handleUpdateBatch(batch.id, { expiryDate: e.target.value })}
+                        className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-sm"
+                      />
+                    </label>
+                    <label className="flex items-center gap-2 text-xs font-bold text-slate-600">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(batch.isOpened)}
+                        onChange={(e) =>
+                          handleUpdateBatch(batch.id, {
+                            isOpened: e.target.checked,
+                            openedExpirationDate: e.target.checked ? batch.openedExpirationDate : '',
+                          })
+                        }
+                      />
+                      Pacote aberto
+                    </label>
+                    {batch.isOpened && (
+                      <label className="block text-xs font-bold text-slate-600">
+                        Validade após aberto
+                        <input
+                          type="date"
+                          value={batch.openedExpirationDate || ''}
+                          onChange={(e) => handleUpdateBatch(batch.id, { openedExpirationDate: e.target.value })}
+                          className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-sm"
+                        />
+                      </label>
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              <form onSubmit={handleAddBatch} className="mt-4 p-3 rounded-2xl bg-teal-50/60 border border-teal-200 space-y-2">
+                <p className="text-sm font-bold text-teal-900">Novo lote</p>
+                <label className="block text-xs font-bold text-slate-600">
+                  Quantidade ({selectedProduct.unit})
+                  <input
+                    type="number"
+                    step="any"
+                    min="0.1"
+                    required
+                    value={newBatchForm.quantity}
+                    onChange={(e) => setNewBatchForm({ ...newBatchForm, quantity: e.target.value })}
+                    className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-sm"
+                  />
+                </label>
+                <label className="block text-xs font-bold text-slate-600">
+                  Validade (opcional)
+                  <input
+                    type="date"
+                    value={newBatchForm.expiryDate}
+                    onChange={(e) => setNewBatchForm({ ...newBatchForm, expiryDate: e.target.value })}
+                    className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-sm"
+                  />
+                </label>
+                <button type="submit" className="w-full py-2.5 rounded-xl font-bold text-sm text-white bg-teal-700">
+                  Adicionar lote
+                </button>
+              </form>
             </div>
           </div>
         )}
