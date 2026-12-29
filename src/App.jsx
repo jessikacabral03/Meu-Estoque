@@ -1807,6 +1807,138 @@ export default function App() {
           </div>
         )}
 
+        {/* MODAL DE NOVO LOCAL */}
+        {isCategoryModalOpen && (
+          <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50 backdrop-blur-[2px]">
+            <div className="w-full max-w-md bg-white rounded-t-3xl sm:rounded-3xl p-5 shadow-2xl max-h-[90vh] overflow-y-auto">
+              <div className="flex items-center justify-between mb-4">
+                <h2 className="text-lg font-bold text-slate-900">Novo local</h2>
+                <button
+                  type="button"
+                  onClick={() => setIsCategoryModalOpen(false)}
+                  aria-label="Fechar"
+                  className="p-2 rounded-full bg-slate-100 text-slate-500"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <form onSubmit={handleCreateCategory} className="space-y-4">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1.5">Nome do local</label>
+                  <input
+                    type="text"
+                    required
+                    value={newCategoryForm.label}
+                    onChange={(e) => setNewCategoryForm({ ...newCategoryForm, label: e.target.value })}
+                    placeholder="Ex: Garagem, Escritório..."
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-teal-500/30 focus:border-teal-600"
+                  />
+                </div>
+
+                <div>
+                  <p className="text-xs font-bold text-slate-700 mb-1.5">Ícone</p>
+                  <div className="grid grid-cols-7 gap-2">
+                    {Object.entries(ICON_MAP).map(([key, Icon]) => (
+                      <button
+                        key={key}
+                        type="button"
+                        onClick={() => setNewCategoryForm({ ...newCategoryForm, iconKey: key })}
+                        aria-label={`Ícone ${key}`}
+                        aria-pressed={newCategoryForm.iconKey === key}
+                        className={`h-10 rounded-xl border flex items-center justify-center ${
+                          newCategoryForm.iconKey === key
+                            ? 'bg-teal-700 text-white border-teal-700'
+                            : 'bg-white text-slate-600 border-slate-200'
+                        }`}
+                      >
+                        <Icon className="w-5 h-5" />
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <p className="text-xs font-bold text-slate-700 mb-1.5">Cor</p>
+                  <div className="flex flex-wrap gap-2.5">
+                    {COLOR_OPTIONS.map((c) => (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => setNewCategoryForm({ ...newCategoryForm, colorId: c.id })}
+                        aria-label={c.label}
+                        aria-pressed={newCategoryForm.colorId === c.id}
+                        className={`w-8 h-8 rounded-full flex items-center justify-center text-white ${c.swatch}`}
+                      >
+                        {newCategoryForm.colorId === c.id && <Check className="w-4 h-4" />}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  className="w-full py-3 rounded-xl font-bold text-sm text-white bg-teal-700 hover:bg-teal-800"
+                >
+                  Criar local
+                </button>
+              </form>
+            </div>
+          </div>
+        )}
+
+        {/* MODAL DE ADICIONAR ITEM DO ESTOQUE À LISTA DE COMPRAS */}
+        {isAddToShoppingOpen && (
+          <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50 backdrop-blur-[2px]">
+            <div className="w-full max-w-md bg-white rounded-t-3xl sm:rounded-3xl p-5 shadow-2xl max-h-[90vh] overflow-y-auto">
+              <div className="flex items-center justify-between mb-4">
+                <h2 className="text-lg font-bold text-slate-900">Adicionar à lista</h2>
+                <button
+                  type="button"
+                  onClick={() => setIsAddToShoppingOpen(false)}
+                  aria-label="Fechar"
+                  className="p-2 rounded-full bg-slate-100 text-slate-500"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <input
+                type="text"
+                value={shoppingSearchQuery}
+                onChange={(e) => setShoppingSearchQuery(e.target.value)}
+                placeholder="Buscar no estoque..."
+                className="w-full px-3.5 py-2.5 mb-3 rounded-xl border border-slate-300 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-teal-500/30 focus:border-teal-600"
+              />
+
+              {availableToAddToShopping.length === 0 ? (
+                <p className="text-sm text-slate-500 text-center py-6">
+                  Nenhum item disponível para adicionar.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {availableToAddToShopping.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => handleAddManualToShopping(item)}
+                      className="w-full flex items-center justify-between gap-3 p-3 rounded-xl border border-slate-200 text-left hover:border-teal-400"
+                    >
+                      <span className="min-w-0">
+                        <span className="block text-sm font-bold text-slate-800 truncate">{item.name}</span>
+                        <span className="block text-[11px] text-slate-500">
+                          {getCategoryMeta(item.category).shortLabel} • Atual: {item.quantity} {item.unit}
+                        </span>
+                      </span>
+                      <Plus className="w-4 h-4 text-teal-700 shrink-0" />
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* MODAL DE SINCRONIZAÇÃO JSON / DRIVE */}
         {isSyncModalOpen && (
           <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50 backdrop-blur-[2px]">
