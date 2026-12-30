@@ -38,17 +38,21 @@ import {
   Copy,
   Download,
   Upload,
-  Link2
+  Link2,
+  FolderOpen
 } from 'lucide-react';
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import { Filesystem, Directory, Encoding } from '@capacitor/filesystem';
 import { Share } from '@capacitor/share';
+import { Clipboard } from '@capacitor/clipboard';
 
 // --- CONFIGURAÇÕES E CONSTANTES ---
 const STORAGE_KEY = 'estoque_domestico_v6';
 const CATEGORIES_STORAGE_KEY = 'estoque_domestico_locais_v1';
 const MANUAL_SHOPPING_KEY = 'estoque_domestico_lista_manual_v1';
 const SYNC_URL_KEY = 'estoque_domestico_sync_url_v1';
+const HISTORY_KEY = 'estoque_domestico_historico_v1';
+const DRIVE_FOLDER_LINK = /https:\/\/drive\.google\.com\/\S*folders\/[\w-]+\S*/;
 
 const ICON_MAP = {
   UtensilsCrossed,
@@ -222,6 +226,93 @@ const SORT_OPTIONS = [
   { id: 'validade', label: 'Vencimento' },
 ];
 
+// Recorte do produto em um local: só os lotes que estão lá.
+const atPlace = (item, placeId) => {
+  if (!item.batches?.length || !item.batches.some((b) => (b.category || item.category) === placeId)) return item;
+  const batches = item.batches.filter((b) => (b.category || item.category) === placeId);
+  return {
+    ...item,
+    batches,
+    quantity: Math.round(batches.reduce((sum, b) => sum + Number(b.quantity), 0) * 100) / 100,
+  };
+};
+
+// --- HISTÓRICO (voltar um passo) ---
+const describeChange = (before, after) => {
+  const parts = [];
+  const byId = (list) => new Map(list.map((x) => [x.id, x]));
+  const oldItems = byId(before.items);
+  const newItems = byId(after.items);
+  const oldCats = byId(before.categories);
+  const newCats = byId(after.categories);
+  const placeNames = (item, cats) => placesOf(item).map((id) => cats.get(id)?.label || id).sort().join(', ');
+
+  after.categories.forEach((c) => !oldCats.has(c.id) && parts.push(`Local "${c.label}" criado`));
+  before.categories.forEach((c) => !newCats.has(c.id) && parts.push(`Local "${c.label}" excluído`));
+  after.items.forEach((item) => {
+    const old = oldItems.get(item.id);
+    if (!old) return parts.push(`"${item.name}" adicionado`);
+    if (JSON.stringify(old) === JSON.stringify(item)) return;
+    const changes = [];
+    if (Number(old.quantity) !== Number(item.quantity)) changes.push(`quantidade de ${old.quantity} para ${item.quantity} ${item.unit}`);
+    const from = placeNames(old, oldCats);
+    const to = placeNames(item, newCats);
+    if (from !== to) changes.push(`local de ${from} para ${to}`);
+    parts.push(`"${item.name}": ${changes.join('; ') || 'dados alterados'}`);
+  });
+  before.items.forEach((item) => !newItems.has(item.id) && parts.push(`"${item.name}" excluído`));
+
+  const wasListed = new Set(before.manualShoppingIds);
+  const isListed = new Set(after.manualShoppingIds);
+  after.manualShoppingIds.forEach((id) => !wasListed.has(id) && parts.push(`"${newItems.get(id)?.name}" colocado na lista de compras`));
+  before.manualShoppingIds.forEach((id) => !isListed.has(id) && parts.push(`"${oldItems.get(id)?.name}" retirado da lista de compras`));
+
+  if (!parts.length) return null;
+  return parts.length > 3 ? `${parts.slice(0, 3).join('. ')} e mais ${parts.length - 3} alterações` : parts.join('. ');
+};
+
+const sortItems = (list, keys, getCategoryMeta) => {
+  const placeName = (item) => placesOf(item).map((id) => getCategoryMeta(id).label).sort()[0];
+  const compare = {
+    local: (a, b) => placeName(a).localeCompare(placeName(b), 'pt-BR'),
+    nome: (a, b) => a.name.localeCompare(b.name, 'pt-BR'),
+    validade: (a, b) => (a.expiryDate || '9999').localeCompare(b.expiryDate || '9999'),
+  };
+  return [...list].sort((a, b) => {
+    for (const key of keys) {
+      const result = compare[key](a, b);
+      if (result) return result;
+    }
+    return 0;
+  });
+};
+
+function SortChips({ keys, onChange }) {
+  return (
+    <div>
+      <p className="text-xs font-bold text-slate-600 mb-1.5">Ordenar por (toque na ordem de prioridade)</p>
+      <div className="flex flex-wrap gap-2">
+        {SORT_OPTIONS.map((o) => {
+          const position = keys.indexOf(o.id);
+          return (
+            <button
+              key={o.id}
+              type="button"
+              onClick={() => onChange(position >= 0 ? keys.filter((k) => k !== o.id) : [...keys, o.id])}
+              aria-pressed={position >= 0}
+              className={`px-3.5 py-2 rounded-full text-xs font-semibold border ${
+                position >= 0 ? 'bg-teal-700 text-white border-teal-700' : 'bg-white text-slate-600 border-slate-200'
+              }`}
+            >
+              {position >= 0 ? `${position + 1}º ` : ''}{o.label}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 // --- GOOGLE DRIVE ---
 // No app instalado, o CapacitorHttp faz o pedido pelo Android, sem o bloqueio de CORS do navegador.
 const httpGetText = async (url) => {
@@ -309,7 +400,9 @@ export default function App() {
 
   // Estado de confirmação de exclusão (sem usar window.confirm)
   const [deleteConfirmId, setDeleteConfirmId] = useState(null);
-  const [isResetConfirmOpen, setIsResetConfirmOpen] = useState(false);
+  const [isUndoOpen, setIsUndoOpen] = useState(false);
+  const [isPlacesListOpen, setIsPlacesListOpen] = useState(false);
+  const [stockSortKeys, setStockSortKeys] = useState([]);
   const [moveForm, setMoveForm] = useState({});
   const [listKind, setListKind] = useState(null);
   const [listPlace, setListPlace] = useState('todos');
@@ -368,7 +461,6 @@ export default function App() {
   const [jsonText, setJsonText] = useState('');
   const [isSyncing, setIsSyncing] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState(null);
-  const [autoSyncEnabled, setAutoSyncEnabled] = useState(false);
 
   // Salvar locais no localStorage sempre que categories mudar
   useEffect(() => {
@@ -405,6 +497,82 @@ export default function App() {
       console.error('Erro ao salvar URL de sincronização:', error);
     }
   }, [syncUrl]);
+
+  // Guarda o estado anterior a cada alteração (até 20 passos)
+  const [history, setHistory] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem(HISTORY_KEY)) || [];
+    } catch {
+      return [];
+    }
+  });
+  const lastState = useRef({ items, categories, manualShoppingIds });
+
+  useEffect(() => {
+    const before = lastState.current;
+    const after = { items, categories, manualShoppingIds };
+    if (before.items === items && before.categories === categories && before.manualShoppingIds === manualShoppingIds) return;
+    lastState.current = after;
+    const text = describeChange(before, after);
+    if (text) setHistory((prev) => [...prev, { text, state: before }].slice(-20));
+  }, [items, categories, manualShoppingIds]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(HISTORY_KEY, JSON.stringify(history));
+    } catch (error) {
+      console.error('Erro ao salvar o histórico:', error);
+    }
+  }, [history]);
+
+  const handleUndoLast = () => {
+    const entry = history[history.length - 1];
+    if (!entry) return;
+    lastState.current = entry.state;
+    setItems(entry.state.items);
+    setCategories(entry.state.categories);
+    setManualShoppingIds(entry.state.manualShoppingIds);
+    setRecentPurchases((prev) =>
+      prev.filter((r) => entry.state.items.find((i) => i.id === r.itemId)?.batches?.some((b) => b.id === r.recordId))
+    );
+    setSelectedCategory('todos');
+    setHistory((prev) => prev.slice(0, -1));
+    setIsUndoOpen(false);
+    showToast('Última alteração desfeita.');
+  };
+
+  // Abre o Drive; ao voltar para o app, o link de pasta copiado vai para o campo
+  const waitingDriveLink = useRef(false);
+  const handleOpenDrive = () => {
+    waitingDriveLink.current = true;
+    showToast('No Drive, toque nos ⋮ da pasta, "Copiar link", e volte ao app.');
+    window.open('https://drive.google.com/drive/my-drive', '_blank');
+  };
+
+  useEffect(() => {
+    const onReturn = async () => {
+      if (document.visibilityState !== 'visible' || !waitingDriveLink.current) return;
+      try {
+        const { value } = await Clipboard.read();
+        const link = value?.match(DRIVE_FOLDER_LINK)?.[0];
+        if (link) {
+          waitingDriveLink.current = false;
+          setSyncUrl(link);
+          showToast('Link da pasta preenchido!');
+        } else {
+          showToast('Nenhum link de pasta copiado.', 'error');
+        }
+      } catch {
+        showToast('Não consegui ler o link copiado. Cole no campo.', 'error');
+      }
+    };
+    // pequena espera: o Android só libera a área de transferência com o app em foco
+    const delayed = () => setTimeout(onReturn, 400);
+    document.addEventListener('visibilitychange', delayed);
+    return () => document.removeEventListener('visibilitychange', delayed);
+  }, []);
+
+  const sortedPlaces = () => [...categories].sort((a, b) => a.label.localeCompare(b.label, 'pt-BR'));
 
   // Montar pacote JSON completo do app
   const buildExportPayload = () =>
@@ -548,15 +716,6 @@ export default function App() {
       setIsSyncing(false);
     }
   };
-
-  // Atualização automática a cada 30s se ativado
-  useEffect(() => {
-    if (!autoSyncEnabled || !syncUrl.trim()) return;
-    const timer = setInterval(() => {
-      handleFetchFromUrl(true);
-    }, 30000);
-    return () => clearInterval(timer);
-  }, [autoSyncEnabled, syncUrl]);
 
   // Produto selecionado no modal de lotes (sempre sincronizado com o estado items)
   const selectedProduct = useMemo(
@@ -738,39 +897,42 @@ export default function App() {
     });
   };
 
-  // Move todo o lote, ou só parte dele, para outro local
+  // O que pode sair de um lote: uma embalagem aberta específica ou uma quantidade de fechadas
+  const getMoveChoice = (batch) => {
+    const levels = openLevelsOf(batch);
+    const closed = Math.max(0, Math.round((Number(batch.quantity) - levels.length) * 100) / 100);
+    const saved = moveForm[batch.id] || {};
+    let what = saved.what ?? (levels.length ? '0' : 'closed');
+    if (what === 'closed' ? closed <= 0 : levels[Number(what)] === undefined) what = levels.length ? '0' : 'closed';
+    return { ...saved, levels, closed, what, qty: saved.qty ?? Math.min(1, closed) };
+  };
+
   const handleMoveBatch = (batchId) => {
     const batches = getItemBatches(selectedProduct);
     const batch = batches.find((b) => b.id === batchId);
-    const { to, qty } = moveForm[batchId] || {};
-    const amount = Math.round(Number(qty ?? batch.quantity) * 100) / 100;
+    const { to, what, qty, levels, closed } = getMoveChoice(batch);
     if (!to) return showToast('Escolha o local de destino.', 'error');
-    if (!(amount > 0 && amount <= batch.quantity)) return showToast('Quantidade inválida para este lote.', 'error');
-    const updated =
-      amount === Number(batch.quantity)
-        ? batches.map((b) => (b.id === batchId ? { ...b, category: to } : b))
-        : batches.flatMap((b) =>
-            b.id === batchId
-              ? [
-                  {
-                    ...b,
-                    quantity: Math.round((b.quantity - amount) * 100) / 100,
-                    isOpened: openLevelsOf(b).length > Math.ceil(amount),
-                    openLevels: openLevelsOf(b).slice(Math.ceil(amount)),
-                  },
-                  {
-                    ...b,
-                    id: `mov-${Date.now()}`,
-                    quantity: amount,
-                    category: to,
-                    openLevels: openLevelsOf(b).slice(0, Math.ceil(amount)),
-                  },
-                ]
-              : [b]
-          );
+    const opened = what !== 'closed';
+    const amount = opened ? Math.min(1, Number(batch.quantity)) : Math.round(Number(qty) * 100) / 100;
+    if (!(amount > 0 && (opened || amount <= closed))) return showToast('Quantidade inválida para este lote.', 'error');
+
+    const movedLevels = opened ? [levels[Number(what)]] : [];
+    const keptLevels = opened ? levels.filter((_, i) => i !== Number(what)) : levels;
+    const withOpened = (b, list) => ({
+      ...b,
+      isOpened: list.length > 0,
+      openLevels: list,
+      ...(list.length ? {} : { openedExpirationDate: '', openedAt: '' }),
+    });
+    const moved = withOpened({ ...batch, id: `mov-${Date.now()}`, quantity: amount, category: to }, movedLevels);
+    const left = Math.round((Number(batch.quantity) - amount) * 100) / 100;
+    const updated = batches.flatMap((b) => {
+      if (b.id !== batchId) return [b];
+      return left > 0 ? [withOpened({ ...b, quantity: left }, keptLevels), moved] : [moved];
+    });
     setItems((prev) => prev.map((it) => (it.id === selectedProduct.id ? syncItemFromBatches(it, updated) : it)));
     setMoveForm({});
-    showToast(`Movido para ${getCategoryMeta(to).label}.`);
+    showToast(`${amount} ${selectedProduct.unit} movido(s) para ${getCategoryMeta(to).label}.`);
   };
 
   const handleDeleteCategory = () => {
@@ -1074,15 +1236,6 @@ export default function App() {
     showToast(`Compra de "${record.name}" desfeita.`);
   };
 
-  const handleResetDemoData = () => {
-    setManualShoppingIds([]);
-    setRecentPurchases([]);
-    setIsResetConfirmOpen(false);
-    setCategories(INITIAL_CATEGORIES);
-    setItems(INITIAL_ITEMS);
-    showToast('Dados de exemplo restaurados!');
-  };
-
   const handleCreateCategory = (e) => {
     e.preventDefault();
     const trimmedName = newCategoryForm.label.trim();
@@ -1127,27 +1280,14 @@ export default function App() {
     setListPlace('todos');
   };
 
-  const toggleSort = (id) =>
-    setSortKeys((prev) => (prev.includes(id) ? prev.filter((k) => k !== id) : [...prev, id]));
-
   // Lista dos botões do Início, ordenada pelos critérios na ordem em que foram escolhidos
   const getSummaryList = () => {
     const source = { todos: items, baixo: lowStockItems, falta: outOfStockItems }[listKind] || [];
-    const placeName = (item) => placesOf(item).map((id) => getCategoryMeta(id).label).sort()[0];
-    const compare = {
-      local: (a, b) => placeName(a).localeCompare(placeName(b), 'pt-BR'),
-      nome: (a, b) => a.name.localeCompare(b.name, 'pt-BR'),
-      validade: (a, b) => (a.expiryDate || '9999').localeCompare(b.expiryDate || '9999'),
-    };
-    return source
-      .filter((item) => listPlace === 'todos' || placesOf(item).includes(listPlace))
-      .sort((a, b) => {
-        for (const key of sortKeys) {
-          const result = compare[key](a, b);
-          if (result) return result;
-        }
-        return 0;
-      });
+    return sortItems(
+      source.filter((item) => listPlace === 'todos' || placesOf(item).includes(listPlace)),
+      sortKeys,
+      getCategoryMeta
+    );
   };
 
   const navigateToCategory = (categoryId) => {
@@ -1186,8 +1326,8 @@ export default function App() {
                 <Cloud className="w-4 h-4" />
               </button>
               <button
-                onClick={() => setIsResetConfirmOpen(true)}
-                title="Restaurar dados de exemplo"
+                onClick={() => (history.length ? setIsUndoOpen(true) : showToast('Não há alterações para voltar.', 'error'))}
+                title="Voltar um passo" aria-label="Voltar um passo"
                 className="p-2.5 rounded-full bg-white text-slate-500 hover:text-teal-700 hover:bg-teal-50 border border-slate-200/80 transition-colors active:scale-95"
               >
                 <RotateCcw className="w-4 h-4" />
@@ -1238,7 +1378,7 @@ export default function App() {
                       <Plus className="w-3.5 h-3.5" /> Novo local
                     </button>
                     <button
-                      onClick={() => navigateToCategory('todos')}
+                      onClick={() => setIsPlacesListOpen(true)}
                       className="text-xs font-semibold text-slate-500 hover:text-teal-700 flex items-center gap-0.5"
                     >
                       Ver todos <ArrowRight className="w-3.5 h-3.5" />
@@ -1428,6 +1568,8 @@ export default function App() {
                 })}
               </div>
 
+              <SortChips keys={stockSortKeys} onChange={setStockSortKeys} />
+
               {/* Lista de Cards de Estoque */}
               {filteredStockItems.length === 0 ? (
                 <div className="bg-white rounded-3xl p-8 text-center border border-slate-200/70 mt-4">
@@ -1441,7 +1583,8 @@ export default function App() {
                 </div>
               ) : (
                 <div className="space-y-3">
-                  {filteredStockItems.map((item) => {
+                  {sortItems(filteredStockItems, stockSortKeys, getCategoryMeta).map((item) => {
+                    const local = atPlace(item, selectedCategory);
                     const cat = getCategoryMeta(item.category);
                     const CatIcon = getCategoryIcon(cat);
                     const isLow = Number(item.quantity) <= Number(item.minQuantity);
@@ -1480,7 +1623,7 @@ export default function App() {
                                   return (
                                     <span className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border ${status.badgeClass}`}>
                                       <PackageOpen className="w-3 h-3" />
-                                      {openSummary(item)}
+                                      {openSummary(local) || 'Aberto em outro local'}
                                       {item.openedExpirationDate
                                         ? ` • vence ${formatDateBR(item.openedExpirationDate)}`
                                         : ''}
@@ -1522,6 +1665,9 @@ export default function App() {
                         {/* Linha inferior: Validade + Controle +/- rápido */}
                         <div className="flex items-center justify-between mt-3.5 pt-3 border-t border-slate-100">
                           <div className="flex items-center gap-1.5 text-xs">
+                            {local.quantity !== item.quantity && (
+                              <span className="font-bold text-slate-600">Total: {item.quantity}</span>
+                            )}
                             <Calendar className={`w-3.5 h-3.5 ${isExpiring ? 'text-rose-500' : 'text-slate-400'}`} />
                             <span className={isExpiring ? 'text-rose-600 font-semibold' : 'text-slate-500'}>
                               {item.expiryDate ? `Val: ${formatDateBR(item.expiryDate)}` : 'Sem validade'}
@@ -1545,7 +1691,7 @@ export default function App() {
                               <Minus className="w-3.5 h-3.5" />
                             </button>
                             <span className="min-w-[3.2rem] text-center text-xs font-bold text-slate-800">
-                              {item.quantity} <span className="font-medium text-slate-500">{item.unit}</span>
+                              {local.quantity} <span className="font-medium text-slate-500">{item.unit}</span>
                             </span>
                             <button
                               onClick={() => handleQuickAdjust(item.id, 1)}
@@ -2282,24 +2428,8 @@ export default function App() {
                 </button>
               </div>
 
-              <p className="text-xs font-bold text-slate-600 mb-1.5">Ordenar por (toque na ordem de prioridade)</p>
-              <div className="flex flex-wrap gap-2 mb-3">
-                {SORT_OPTIONS.map((o) => {
-                  const position = sortKeys.indexOf(o.id);
-                  return (
-                    <button
-                      key={o.id}
-                      type="button"
-                      onClick={() => toggleSort(o.id)}
-                      aria-pressed={position >= 0}
-                      className={`px-3.5 py-2 rounded-full text-xs font-semibold border ${
-                        position >= 0 ? 'bg-teal-700 text-white border-teal-700' : 'bg-white text-slate-600 border-slate-200'
-                      }`}
-                    >
-                      {position >= 0 ? `${position + 1}º ` : ''}{o.label}
-                    </button>
-                  );
-                })}
+              <div className="mb-3">
+                <SortChips keys={sortKeys} onChange={setSortKeys} />
               </div>
               <select
                 value={listPlace}
@@ -2329,7 +2459,8 @@ export default function App() {
                       {placesOf(item).map((id) => getCategoryMeta(id).label).join(', ')}
                     </span>
                     <span className="block text-xs text-slate-600">
-                      Atual: {item.quantity} {item.unit} • Mín: {item.minQuantity}
+                      Atual: {atPlace(item, listPlace).quantity} {item.unit}
+                      {atPlace(item, listPlace).quantity !== item.quantity ? ` neste local (total ${item.quantity})` : ''} • Mín: {item.minQuantity}
                     </span>
                     <span className="block text-xs text-slate-500">
                       {item.expiryDate ? `Val: ${formatDateBR(item.expiryDate)}` : 'Sem validade'}
@@ -2347,36 +2478,77 @@ export default function App() {
           </div>
         )}
 
-        {/* CONFIRMAÇÕES: EXCLUIR ITEM / RESTAURAR EXEMPLO */}
-        {(deleteConfirmId || isResetConfirmOpen) && (
+        {/* CONFIRMAÇÃO DE EXCLUSÃO */}
+        {deleteConfirmId && (
           <div className="fixed inset-0 z-50 flex items-center justify-center p-6 bg-slate-900/50">
             <div role="alertdialog" className="w-full max-w-xs bg-white rounded-3xl p-5 shadow-2xl">
-              <h2 className="text-lg font-bold text-slate-900">
-                {deleteConfirmId ? 'Excluir item?' : 'Restaurar exemplo?'}
-              </h2>
+              <h2 className="text-lg font-bold text-slate-900">Excluir item?</h2>
               <p className="text-sm text-slate-600 mt-2">
-                {deleteConfirmId
-                  ? `"${items.find((i) => i.id === deleteConfirmId)?.name}" será removido do estoque.`
-                  : 'Todos os seus itens e locais serão substituídos pelos dados de exemplo.'}
+                "{items.find((i) => i.id === deleteConfirmId)?.name}" será removido do estoque.
               </p>
               <div className="flex gap-2.5 mt-5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setDeleteConfirmId(null);
-                    setIsResetConfirmOpen(false);
-                  }}
-                  className="flex-1 py-3 rounded-xl font-bold text-sm text-slate-600 bg-slate-100"
-                >
+                <button type="button" onClick={() => setDeleteConfirmId(null)} className="flex-1 py-3 rounded-xl font-bold text-sm text-slate-600 bg-slate-100">
                   Cancelar
                 </button>
-                <button
-                  type="button"
-                  onClick={() => (deleteConfirmId ? handleDeleteItem(deleteConfirmId) : handleResetDemoData())}
-                  className="flex-1 py-3 rounded-xl font-bold text-sm text-white bg-rose-600"
-                >
-                  {deleteConfirmId ? 'Excluir' : 'Restaurar'}
+                <button type="button" onClick={() => handleDeleteItem(deleteConfirmId)} className="flex-1 py-3 rounded-xl font-bold text-sm text-white bg-rose-600">
+                  Excluir
                 </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* CONFIRMAÇÃO DE VOLTAR UM PASSO */}
+        {isUndoOpen && history.length > 0 && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-6 bg-slate-900/50">
+            <div role="alertdialog" className="w-full max-w-xs bg-white rounded-3xl p-5 shadow-2xl">
+              <h2 className="text-lg font-bold text-slate-900">Voltar um passo?</h2>
+              <p className="text-xs font-bold text-slate-500 mt-2">Será desfeito:</p>
+              <p className="text-sm text-slate-700 mt-1">{history[history.length - 1].text}</p>
+              <div className="flex gap-2.5 mt-5">
+                <button type="button" onClick={() => setIsUndoOpen(false)} className="flex-1 py-3 rounded-xl font-bold text-sm text-slate-600 bg-slate-100">
+                  Cancelar
+                </button>
+                <button type="button" onClick={handleUndoLast} className="flex-1 py-3 rounded-xl font-bold text-sm text-white bg-teal-700">
+                  Voltar
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* LISTA DE AMBIENTES */}
+        {isPlacesListOpen && (
+          <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50">
+            <div role="dialog" aria-label="Ambientes" className="w-full max-w-md bg-white rounded-t-3xl sm:rounded-3xl p-5 shadow-2xl max-h-[90vh] overflow-y-auto">
+              <div className="flex items-center justify-between mb-4">
+                <h2 className="text-lg font-bold text-slate-900">Ambientes ({categories.length})</h2>
+                <button type="button" onClick={() => setIsPlacesListOpen(false)} aria-label="Fechar ambientes" className="p-2 rounded-full bg-slate-100 text-slate-500">
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+              <div className="space-y-2">
+                {sortedPlaces().map((cat) => {
+                  const Icon = getCategoryIcon(cat);
+                  const count = items.filter((i) => placesOf(i).includes(cat.id)).length;
+                  return (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => {
+                        setIsPlacesListOpen(false);
+                        navigateToCategory(cat.id);
+                      }}
+                      className="w-full flex items-center gap-3 p-3 rounded-2xl border border-slate-200 text-left"
+                    >
+                      <span className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${cat.bg} ${cat.color}`}>
+                        <Icon className="w-5 h-5" />
+                      </span>
+                      <span className="flex-1 min-w-0 text-sm font-bold text-slate-800">{cat.label}</span>
+                      <span className="text-xs text-slate-500">{count} {count === 1 ? 'item' : 'itens'}</span>
+                    </button>
+                  );
+                })}
               </div>
             </div>
           </div>
@@ -2454,16 +2626,46 @@ export default function App() {
                       <p className="text-xs font-bold text-slate-600">
                         Está em: {getCategoryMeta(batch.category || selectedProduct.category).label}
                       </p>
+                      {(() => {
+                        const choice = getMoveChoice(batch);
+                        const set = (patch) =>
+                          setMoveForm({ ...moveForm, [batch.id]: { ...moveForm[batch.id], ...patch } });
+                        return (
+                          <div className="space-y-2">
+                            <label className="block text-xs font-bold text-slate-600">
+                              O que mover
+                              <select
+                                value={choice.what}
+                                onChange={(e) => set({ what: e.target.value })}
+                                aria-label={`O que mover do lote ${index + 1}`}
+                                className="mt-1 w-full px-2 py-1.5 rounded-lg border border-slate-300 bg-white text-xs"
+                              >
+                                {choice.levels.map((level, i) => (
+                                  <option key={i} value={String(i)}>
+                                    1 aberto ({OPEN_LEVELS.find((l) => l.id === level)?.label.toLowerCase() || 'nível não informado'})
+                                  </option>
+                                ))}
+                                {choice.closed > 0 && <option value="closed">Fechados ({choice.closed} no lote)</option>}
+                              </select>
+                            </label>
+                            {choice.what === 'closed' && (
+                              <label className="block text-xs font-bold text-slate-600">
+                                Quantos mover
+                                <input
+                                  type="number"
+                                  step="any"
+                                  min="0"
+                                  value={choice.qty}
+                                  onChange={(e) => set({ qty: e.target.value })}
+                                  aria-label={`Quantidade a mover do lote ${index + 1}`}
+                                  className="mt-1 w-full px-2 py-1.5 rounded-lg border border-slate-300 bg-white text-xs"
+                                />
+                              </label>
+                            )}
+                          </div>
+                        );
+                      })()}
                       <div className="flex gap-2">
-                        <input
-                          type="number"
-                          step="any"
-                          min="0"
-                          value={moveForm[batch.id]?.qty ?? batch.quantity}
-                          onChange={(e) => setMoveForm({ ...moveForm, [batch.id]: { ...moveForm[batch.id], qty: e.target.value } })}
-                          aria-label={`Quantidade a mover do lote ${index + 1}`}
-                          className="w-16 px-2 py-1.5 rounded-lg border border-slate-300 bg-white text-xs"
-                        />
                         <select
                           value={moveForm[batch.id]?.to || ''}
                           onChange={(e) => setMoveForm({ ...moveForm, [batch.id]: { ...moveForm[batch.id], to: e.target.value } })}
@@ -2722,14 +2924,11 @@ export default function App() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => setAutoSyncEnabled((v) => !v)}
-                      className={`px-3 py-2 rounded-xl text-[11px] font-bold border transition-colors ${
-                        autoSyncEnabled
-                          ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
-                          : 'bg-white text-slate-600 border-slate-200'
-                      }`}
+                      onClick={handleOpenDrive}
+                      aria-label="Abrir o Google Drive"
+                      className="px-3 py-2 rounded-xl text-[11px] font-bold border bg-white text-teal-800 border-teal-200 flex items-center gap-1.5"
                     >
-                      Auto 30s: {autoSyncEnabled ? 'ON' : 'OFF'}
+                      <FolderOpen className="w-4 h-4" /> Drive
                     </button>
                   </div>
                   {lastSyncedAt && (
