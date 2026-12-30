@@ -188,6 +188,40 @@ const getOpenedPackageStatus = (openedExpirationDate) => {
   return { label: `Em ${days}d`, badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200', textClass: 'text-emerald-700', days };
 };
 
+// Locais onde o produto está: cada lote pode ter o seu (sem isso, vale o local do produto).
+const placesOf = (item) =>
+  item.batches?.length ? [...new Set(item.batches.map((b) => b.category || item.category))] : [item.category];
+
+// --- PACOTES ABERTOS ---
+// Cada posição de openLevels é uma embalagem aberta do lote, com o seu nível.
+const OPEN_LEVELS = [
+  { id: 'menos', label: 'Menos da metade' },
+  { id: 'metade', label: 'Metade' },
+  { id: 'mais', label: 'Mais da metade' },
+];
+
+const openLevelsOf = (batch) => (batch.isOpened ? (batch.openLevels?.length ? batch.openLevels : ['']) : []);
+
+const openSummary = (item) => {
+  const batches = item.batches?.length ? item.batches : [{ ...item, isOpened: item.hasOpenedPackage }];
+  const opened = batches.filter((b) => b.isOpened);
+  if (!opened.length) return null;
+  const levels = opened.flatMap(openLevelsOf);
+  const names = levels.map((id) => OPEN_LEVELS.find((l) => l.id === id)?.label.toLowerCase()).filter(Boolean);
+  const openedAt = opened.map((b) => b.openedAt).filter(Boolean).sort()[0];
+  return [
+    `${levels.length} ${levels.length === 1 ? 'aberto' : 'abertos'}`,
+    names.join(', '),
+    openedAt ? `aberto em ${formatDateBR(openedAt)}` : '',
+  ].filter(Boolean).join(' • ');
+};
+
+const SORT_OPTIONS = [
+  { id: 'local', label: 'Local' },
+  { id: 'nome', label: 'A–Z' },
+  { id: 'validade', label: 'Vencimento' },
+];
+
 // --- GOOGLE DRIVE ---
 // No app instalado, o CapacitorHttp faz o pedido pelo Android, sem o bloqueio de CORS do navegador.
 const httpGetText = async (url) => {
@@ -276,6 +310,12 @@ export default function App() {
   // Estado de confirmação de exclusão (sem usar window.confirm)
   const [deleteConfirmId, setDeleteConfirmId] = useState(null);
   const [isResetConfirmOpen, setIsResetConfirmOpen] = useState(false);
+  const [moveForm, setMoveForm] = useState({});
+  const [listKind, setListKind] = useState(null);
+  const [listPlace, setListPlace] = useState('todos');
+  const [sortKeys, setSortKeys] = useState(['nome']);
+  const [isManagePlacesOpen, setIsManagePlacesOpen] = useState(false);
+  const [categoryToDelete, setCategoryToDelete] = useState(null);
 
   // Estado para o modal de confirmação de compra na aba Compras
   const [purchaseItem, setPurchaseItem] = useState(null);
@@ -525,7 +565,21 @@ export default function App() {
   );
 
   // Helper para recalcular quantidade total, validade mais próxima e status de aberto a partir dos lotes
-  const syncItemFromBatches = (item, batches) => {
+  const syncItemFromBatches = (item, rawBatches) => {
+    let batches = rawBatches;
+    let category = item.category;
+    if (batches?.length) {
+      batches = batches.map((b) => {
+        if (!b.isOpened) return b;
+        const max = Math.max(1, Math.ceil(Number(b.quantity)));
+        return { ...b, openLevels: openLevelsOf(b).slice(0, max) };
+      });
+      const places = new Set(batches.map((b) => b.category || item.category));
+      if (places.size === 1) {
+        category = [...places][0];
+        batches = batches.map(({ category: _, ...b }) => b);
+      }
+    }
     if (!batches || batches.length === 0) {
       return {
         ...item,
@@ -554,6 +608,7 @@ export default function App() {
 
     return {
       ...item,
+      category,
       batches,
       quantity: totalQty,
       expiryDate: validDates[0] || '',
@@ -577,6 +632,7 @@ export default function App() {
         expiryDate: item.expiryDate || '',
         isOpened: true,
         openedExpirationDate: item.openedExpirationDate || '',
+        openedAt: item.openedAt || '',
       });
       if (qty > 1) {
         list.push({
@@ -594,6 +650,7 @@ export default function App() {
         expiryDate: item.expiryDate || '',
         isOpened: Boolean(item.hasOpenedPackage),
         openedExpirationDate: item.openedExpirationDate || '',
+        openedAt: item.openedAt || '',
       });
     }
     return list;
@@ -601,6 +658,7 @@ export default function App() {
 
   const openProductBatchesModal = (item) => {
     setSelectedProductId(item.id);
+    setMoveForm({});
     setNewBatchForm({
       quantity: 1,
       expiryDate: '',
@@ -659,6 +717,82 @@ export default function App() {
       )
     );
     showToast('Pacote removido.');
+  };
+
+  const handleSetBatchQty = (batchId, value) => {
+    const quantity = Math.round(Number(value) * 100) / 100;
+    if (!Number.isFinite(quantity)) return;
+    if (quantity <= 0) handleRemoveBatch(batchId);
+    else handleUpdateBatch(batchId, { quantity });
+  };
+
+  const handleSetOpenCount = (batch, count) => {
+    const max = Math.ceil(Number(batch.quantity));
+    if (count > max) return showToast('Todas as embalagens deste lote já estão abertas.', 'error');
+    const levels = openLevelsOf(batch);
+    const openLevels = Array.from({ length: Math.max(0, count) }, (_, i) => levels[i] || '');
+    handleUpdateBatch(batch.id, {
+      isOpened: openLevels.length > 0,
+      openLevels,
+      ...(openLevels.length ? {} : { openedExpirationDate: '', openedAt: '' }),
+    });
+  };
+
+  // Move todo o lote, ou só parte dele, para outro local
+  const handleMoveBatch = (batchId) => {
+    const batches = getItemBatches(selectedProduct);
+    const batch = batches.find((b) => b.id === batchId);
+    const { to, qty } = moveForm[batchId] || {};
+    const amount = Math.round(Number(qty ?? batch.quantity) * 100) / 100;
+    if (!to) return showToast('Escolha o local de destino.', 'error');
+    if (!(amount > 0 && amount <= batch.quantity)) return showToast('Quantidade inválida para este lote.', 'error');
+    const updated =
+      amount === Number(batch.quantity)
+        ? batches.map((b) => (b.id === batchId ? { ...b, category: to } : b))
+        : batches.flatMap((b) =>
+            b.id === batchId
+              ? [
+                  {
+                    ...b,
+                    quantity: Math.round((b.quantity - amount) * 100) / 100,
+                    isOpened: openLevelsOf(b).length > Math.ceil(amount),
+                    openLevels: openLevelsOf(b).slice(Math.ceil(amount)),
+                  },
+                  {
+                    ...b,
+                    id: `mov-${Date.now()}`,
+                    quantity: amount,
+                    category: to,
+                    openLevels: openLevelsOf(b).slice(0, Math.ceil(amount)),
+                  },
+                ]
+              : [b]
+          );
+    setItems((prev) => prev.map((it) => (it.id === selectedProduct.id ? syncItemFromBatches(it, updated) : it)));
+    setMoveForm({});
+    showToast(`Movido para ${getCategoryMeta(to).label}.`);
+  };
+
+  const handleDeleteCategory = () => {
+    const { id, target } = categoryToDelete;
+    const remaining = categories.filter((c) => c.id !== id);
+    if (!remaining.length) return;
+    const destination = remaining.some((c) => c.id === target) ? target : remaining[0].id;
+    const swap = (cat) => (cat === id ? destination : cat);
+    setItems((prev) =>
+      prev.map((it) => {
+        const moved = { ...it, category: swap(it.category) };
+        if (!it.batches?.length) return moved;
+        return syncItemFromBatches(
+          moved,
+          it.batches.map((b) => (b.category ? { ...b, category: swap(b.category) } : b))
+        );
+      })
+    );
+    setCategories(remaining);
+    if (selectedCategory === id) setSelectedCategory('todos');
+    setCategoryToDelete(null);
+    showToast('Local excluído.');
   };
 
   // Exibir notificação rápida (Snackbar estilo Material Design)
@@ -731,7 +865,7 @@ export default function App() {
     return items.filter((item) => {
       const matchesCat =
         selectedCategory === 'todos' ||
-        (selectedCategory === 'abertos' ? item.hasOpenedPackage && Number(item.quantity) > 0 : item.category === selectedCategory);
+        (selectedCategory === 'abertos' ? item.hasOpenedPackage && Number(item.quantity) > 0 : placesOf(item).includes(selectedCategory));
       const matchesSearch = item.name.toLowerCase().includes(searchQuery.toLowerCase().trim());
       return matchesCat && matchesSearch;
     });
@@ -742,7 +876,7 @@ export default function App() {
     setEditingItem(null);
     setFormData({
       name: '',
-      category: defaultCategory !== 'todos' && defaultCategory !== 'abertos' ? defaultCategory : 'armarios',
+      category: categories.some((c) => c.id === defaultCategory) ? defaultCategory : categories[0].id,
       quantity: 1,
       minQuantity: 1,
       unit: 'un',
@@ -764,6 +898,7 @@ export default function App() {
       expiryDate: item.expiryDate || '',
       hasOpenedPackage: Boolean(item.hasOpenedPackage),
       openedExpirationDate: item.openedExpirationDate || '',
+      openedAt: item.openedAt || item.batches?.find((b) => b.isOpened)?.openedAt || '',
     });
     setIsModalOpen(true);
   };
@@ -784,6 +919,7 @@ export default function App() {
       expiryDate: formData.expiryDate,
       hasOpenedPackage: Boolean(formData.hasOpenedPackage),
       openedExpirationDate: formData.hasOpenedPackage ? formData.openedExpirationDate : '',
+      openedAt: formData.hasOpenedPackage ? formData.openedAt || '' : '',
     };
 
     if (editingItem) {
@@ -793,6 +929,9 @@ export default function App() {
           const updated = { ...it, ...sanitizedItem };
           if (!it.batches?.length) return updated;
           let batches = it.batches;
+          if (sanitizedItem.category !== it.category) {
+            batches = batches.map(({ category: _, ...b }) => b);
+          }
           if (sanitizedItem.expiryDate !== (it.expiryDate || '')) {
             batches = batches.map((b) =>
               (b.expiryDate || '') === (it.expiryDate || '') ? { ...b, expiryDate: sanitizedItem.expiryDate } : b
@@ -801,12 +940,17 @@ export default function App() {
           const delta = round2(sanitizedItem.quantity - Number(it.quantity));
           if (delta !== 0) batches = adjustBatches(batches, delta);
           if (!sanitizedItem.hasOpenedPackage) {
-            batches = batches.map((b) => ({ ...b, isOpened: false, openedExpirationDate: '' }));
+            batches = batches.map((b) => ({ ...b, isOpened: false, openedExpirationDate: '', openedAt: '', openLevels: [] }));
           } else {
             const hadOpened = batches.some((b) => b.isOpened);
             batches = batches.map((b, i) =>
               b.isOpened || (!hadOpened && i === 0)
-                ? { ...b, isOpened: true, openedExpirationDate: sanitizedItem.openedExpirationDate }
+                ? {
+                    ...b,
+                    isOpened: true,
+                    openedExpirationDate: sanitizedItem.openedExpirationDate,
+                    openedAt: sanitizedItem.openedAt,
+                  }
                 : b
             );
           }
@@ -826,6 +970,12 @@ export default function App() {
   };
 
   const handleQuickAdjust = (id, delta) => {
+    const target = items.find((i) => i.id === id);
+    if (target?.batches?.length > 1) {
+      openProductBatchesModal(target);
+      showToast('Ajuste a quantidade no lote desejado.');
+      return;
+    }
     setItems((prev) =>
       prev.map((item) => {
         if (item.id !== id) return item;
@@ -972,6 +1122,34 @@ export default function App() {
     showToast(`Local "${trimmedName}" criado!`);
   };
 
+  const openSummaryList = (kind) => {
+    setListKind(kind);
+    setListPlace('todos');
+  };
+
+  const toggleSort = (id) =>
+    setSortKeys((prev) => (prev.includes(id) ? prev.filter((k) => k !== id) : [...prev, id]));
+
+  // Lista dos botões do Início, ordenada pelos critérios na ordem em que foram escolhidos
+  const getSummaryList = () => {
+    const source = { todos: items, baixo: lowStockItems, falta: outOfStockItems }[listKind] || [];
+    const placeName = (item) => placesOf(item).map((id) => getCategoryMeta(id).label).sort()[0];
+    const compare = {
+      local: (a, b) => placeName(a).localeCompare(placeName(b), 'pt-BR'),
+      nome: (a, b) => a.name.localeCompare(b.name, 'pt-BR'),
+      validade: (a, b) => (a.expiryDate || '9999').localeCompare(b.expiryDate || '9999'),
+    };
+    return source
+      .filter((item) => listPlace === 'todos' || placesOf(item).includes(listPlace))
+      .sort((a, b) => {
+        for (const key of sortKeys) {
+          const result = compare[key](a, b);
+          if (result) return result;
+        }
+        return 0;
+      });
+  };
+
   const navigateToCategory = (categoryId) => {
     setSelectedCategory(categoryId);
     setActiveTab('stock');
@@ -1025,18 +1203,18 @@ export default function App() {
             <>
               {/* Cards de Resumo Rápido */}
               <section className="grid grid-cols-3 gap-2.5">
-                <div className="bg-white rounded-2xl p-3 border border-slate-200/70 shadow-sm text-center">
+                <button type="button" onClick={() => openSummaryList('todos')} className="bg-white rounded-2xl p-3 border border-slate-200/70 shadow-sm text-center">
                   <p className="text-2xl font-extrabold text-teal-700">{items.length}</p>
                   <p className="text-[11px] font-semibold text-slate-500 mt-0.5">Itens</p>
-                </div>
-                <div className="bg-white rounded-2xl p-3 border border-amber-200/70 shadow-sm text-center">
+                </button>
+                <button type="button" onClick={() => openSummaryList('baixo')} className="bg-white rounded-2xl p-3 border border-amber-200/70 shadow-sm text-center">
                   <p className="text-2xl font-extrabold text-amber-600">{lowStockItems.length}</p>
                   <p className="text-[11px] font-semibold text-slate-500 mt-0.5">Alerta baixo</p>
-                </div>
-                <div className="bg-white rounded-2xl p-3 border border-rose-200/70 shadow-sm text-center">
+                </button>
+                <button type="button" onClick={() => openSummaryList('falta')} className="bg-white rounded-2xl p-3 border border-rose-200/70 shadow-sm text-center">
                   <p className="text-2xl font-extrabold text-rose-600">{outOfStockItems.length}</p>
                   <p className="text-[11px] font-semibold text-slate-500 mt-0.5">Em falta</p>
-                </div>
+                </button>
               </section>
 
               {/* Categorias / Locais da Casa */}
@@ -1044,6 +1222,15 @@ export default function App() {
                 <div className="flex items-center justify-between mb-3 px-0.5">
                   <h2 className="text-sm font-bold text-slate-800">Locais da Casa</h2>
                   <div className="flex items-center gap-3">
+                    <button
+                      onClick={() => {
+                        setCategoryToDelete(null);
+                        setIsManagePlacesOpen(true);
+                      }}
+                      className="text-xs font-semibold text-slate-500 hover:text-rose-600 flex items-center gap-1"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" /> Excluir
+                    </button>
                     <button
                       onClick={() => setIsCategoryModalOpen(true)}
                       className="text-xs font-bold text-teal-700 bg-teal-50 hover:bg-teal-100 border border-teal-200/80 px-2.5 py-1 rounded-full flex items-center gap-1 transition-colors"
@@ -1062,7 +1249,7 @@ export default function App() {
                 <div className="grid grid-cols-2 gap-3">
                   {categories.map((cat) => {
                     const Icon = getCategoryIcon(cat);
-                    const catItems = items.filter((i) => i.category === cat.id);
+                    const catItems = items.filter((i) => placesOf(i).includes(cat.id));
                     const catLow = catItems.filter((i) => Number(i.quantity) <= Number(i.minQuantity)).length;
 
                     return (
@@ -1124,6 +1311,7 @@ export default function App() {
                                 ? `Aberto vence: ${formatDateBR(item.openedExpirationDate)}`
                                 : 'Sem data após aberto'}
                             </p>
+                            <p className="text-[11px] text-sky-700">{openSummary(item)}</p>
                           </div>
                           <span
                             className={`shrink-0 px-2.5 py-1 rounded-full text-[11px] font-bold border ${status.badgeClass}`}
@@ -1223,7 +1411,7 @@ export default function App() {
                 </button>
                 {categories.map((cat) => {
                   const isActive = selectedCategory === cat.id;
-                  const count = items.filter((i) => i.category === cat.id).length;
+                  const count = items.filter((i) => placesOf(i).includes(cat.id)).length;
                   return (
                     <button
                       key={cat.id}
@@ -1275,17 +1463,26 @@ export default function App() {
                             <div className="min-w-0">
                               <h3 className="text-sm font-bold text-slate-900 truncate">{item.name}</h3>
                               <div className="flex flex-wrap items-center gap-1.5 mt-1">
-                                <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${cat.badge}`}>
-                                  {cat.shortLabel}
-                                </span>
+                                {placesOf(item).map((placeId) => {
+                                  const place = getCategoryMeta(placeId);
+                                  const here = item.batches
+                                    ?.filter((b) => (b.category || item.category) === placeId)
+                                    .reduce((sum, b) => sum + Number(b.quantity), 0);
+                                  return (
+                                    <span key={placeId} className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${place.badge}`}>
+                                      {place.shortLabel}
+                                      {placesOf(item).length > 1 ? `: ${Math.round(here * 100) / 100}` : ''}
+                                    </span>
+                                  );
+                                })}
                                 {item.hasOpenedPackage && (() => {
                                   const status = getOpenedPackageStatus(item.openedExpirationDate);
                                   return (
                                     <span className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border ${status.badgeClass}`}>
                                       <PackageOpen className="w-3 h-3" />
-                                      Pacote aberto
+                                      {openSummary(item)}
                                       {item.openedExpirationDate
-                                        ? ` • ${formatDateBR(item.openedExpirationDate)}`
+                                        ? ` • vence ${formatDateBR(item.openedExpirationDate)}`
                                         : ''}
                                     </span>
                                   );
@@ -1785,6 +1982,18 @@ export default function App() {
                   </div>
 
                   {formData.hasOpenedPackage && (
+                    <label className="block text-xs font-bold text-slate-600">
+                      Aberto em (opcional)
+                      <input
+                        type="date"
+                        value={formData.openedAt || ''}
+                        onChange={(e) => setFormData({ ...formData, openedAt: e.target.value })}
+                        className="mt-1 w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-sm"
+                      />
+                    </label>
+                  )}
+
+                  {formData.hasOpenedPackage && (
                     <div>
                       <label className="block text-xs font-bold text-slate-600 mb-1.5">
                         Validade após aberto
@@ -2055,6 +2264,89 @@ export default function App() {
           </div>
         )}
 
+        {/* LISTAS DOS BOTÕES DO INÍCIO */}
+        {listKind && (
+          <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50">
+            <div role="dialog" aria-label="Lista de itens" className="w-full max-w-md bg-white rounded-t-3xl sm:rounded-3xl p-5 shadow-2xl max-h-[90vh] overflow-y-auto">
+              <div className="flex items-center justify-between mb-3">
+                <h2 className="text-lg font-bold text-slate-900">
+                  {{ todos: 'Itens', baixo: 'Alerta baixo', falta: 'Em falta' }[listKind]} ({getSummaryList().length})
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setListKind(null)}
+                  aria-label="Fechar lista"
+                  className="p-2 rounded-full bg-slate-100 text-slate-500"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <p className="text-xs font-bold text-slate-600 mb-1.5">Ordenar por (toque na ordem de prioridade)</p>
+              <div className="flex flex-wrap gap-2 mb-3">
+                {SORT_OPTIONS.map((o) => {
+                  const position = sortKeys.indexOf(o.id);
+                  return (
+                    <button
+                      key={o.id}
+                      type="button"
+                      onClick={() => toggleSort(o.id)}
+                      aria-pressed={position >= 0}
+                      className={`px-3.5 py-2 rounded-full text-xs font-semibold border ${
+                        position >= 0 ? 'bg-teal-700 text-white border-teal-700' : 'bg-white text-slate-600 border-slate-200'
+                      }`}
+                    >
+                      {position >= 0 ? `${position + 1}º ` : ''}{o.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <select
+                value={listPlace}
+                onChange={(e) => setListPlace(e.target.value)}
+                aria-label="Filtrar por local"
+                className="w-full px-3 py-2 mb-3 rounded-xl border border-slate-300 bg-white text-sm"
+              >
+                <option value="todos">Todos os locais</option>
+                {categories.map((c) => (
+                  <option key={c.id} value={c.id}>{c.label}</option>
+                ))}
+              </select>
+
+              {getSummaryList().length === 0 && (
+                <p className="text-sm text-slate-500 text-center py-6">Nenhum item nesta lista.</p>
+              )}
+              <div className="space-y-2">
+                {getSummaryList().map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => openProductBatchesModal(item)}
+                    className="w-full text-left p-3 rounded-2xl border border-slate-200 hover:border-teal-400"
+                  >
+                    <span className="block text-sm font-bold text-slate-900">{item.name}</span>
+                    <span className="block text-xs text-slate-600">
+                      {placesOf(item).map((id) => getCategoryMeta(id).label).join(', ')}
+                    </span>
+                    <span className="block text-xs text-slate-600">
+                      Atual: {item.quantity} {item.unit} • Mín: {item.minQuantity}
+                    </span>
+                    <span className="block text-xs text-slate-500">
+                      {item.expiryDate ? `Val: ${formatDateBR(item.expiryDate)}` : 'Sem validade'}
+                    </span>
+                    {openSummary(item) && (
+                      <span className="block text-xs text-sky-700">
+                        {openSummary(item)}
+                        {item.openedExpirationDate ? ` • vence ${formatDateBR(item.openedExpirationDate)}` : ''}
+                      </span>
+                    )}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* CONFIRMAÇÕES: EXCLUIR ITEM / RESTAURAR EXEMPLO */}
         {(deleteConfirmId || isResetConfirmOpen) && (
           <div className="fixed inset-0 z-50 flex items-center justify-center p-6 bg-slate-900/50">
@@ -2130,6 +2422,71 @@ export default function App() {
                         <Trash2 className="w-4 h-4" />
                       </button>
                     </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleSetBatchQty(batch.id, batch.quantity - (['kg', 'L'].includes(selectedProduct.unit) ? 0.5 : 1))}
+                        aria-label={`Diminuir lote ${index + 1}`}
+                        className="w-9 h-9 rounded-full bg-slate-100 text-slate-700 flex items-center justify-center shrink-0"
+                      >
+                        <Minus className="w-4 h-4" />
+                      </button>
+                      <input
+                        key={batch.quantity}
+                        type="number"
+                        step="any"
+                        min="0"
+                        defaultValue={batch.quantity}
+                        onBlur={(e) => e.target.value !== '' && handleSetBatchQty(batch.id, e.target.value)}
+                        aria-label={`Quantidade do lote ${index + 1}`}
+                        className="w-20 text-center px-2 py-1.5 rounded-xl border border-slate-300 bg-white text-sm font-bold"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleSetBatchQty(batch.id, Number(batch.quantity) + (['kg', 'L'].includes(selectedProduct.unit) ? 0.5 : 1))}
+                        aria-label={`Aumentar lote ${index + 1}`}
+                        className="w-9 h-9 rounded-full bg-teal-700 text-white flex items-center justify-center shrink-0"
+                      >
+                        <Plus className="w-4 h-4" />
+                      </button>
+                    </div>
+                    <div className="p-2.5 rounded-xl bg-slate-50 space-y-2">
+                      <p className="text-xs font-bold text-slate-600">
+                        Está em: {getCategoryMeta(batch.category || selectedProduct.category).label}
+                      </p>
+                      <div className="flex gap-2">
+                        <input
+                          type="number"
+                          step="any"
+                          min="0"
+                          value={moveForm[batch.id]?.qty ?? batch.quantity}
+                          onChange={(e) => setMoveForm({ ...moveForm, [batch.id]: { ...moveForm[batch.id], qty: e.target.value } })}
+                          aria-label={`Quantidade a mover do lote ${index + 1}`}
+                          className="w-16 px-2 py-1.5 rounded-lg border border-slate-300 bg-white text-xs"
+                        />
+                        <select
+                          value={moveForm[batch.id]?.to || ''}
+                          onChange={(e) => setMoveForm({ ...moveForm, [batch.id]: { ...moveForm[batch.id], to: e.target.value } })}
+                          aria-label={`Destino do lote ${index + 1}`}
+                          className="flex-1 min-w-0 px-2 py-1.5 rounded-lg border border-slate-300 bg-white text-xs"
+                        >
+                          <option value="">Mover para...</option>
+                          {categories
+                            .filter((c) => c.id !== (batch.category || selectedProduct.category))
+                            .map((c) => (
+                              <option key={c.id} value={c.id}>{c.label}</option>
+                            ))}
+                        </select>
+                        <button
+                          type="button"
+                          onClick={() => handleMoveBatch(batch.id)}
+                          aria-label={`Mover lote ${index + 1}`}
+                          className="px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-teal-700"
+                        >
+                          Mover
+                        </button>
+                      </div>
+                    </div>
                     <label className="block text-xs font-bold text-slate-600">
                       Validade
                       <input
@@ -2139,19 +2496,60 @@ export default function App() {
                         className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-sm"
                       />
                     </label>
-                    <label className="flex items-center gap-2 text-xs font-bold text-slate-600">
-                      <input
-                        type="checkbox"
-                        checked={Boolean(batch.isOpened)}
-                        onChange={(e) =>
-                          handleUpdateBatch(batch.id, {
-                            isOpened: e.target.checked,
-                            openedExpirationDate: e.target.checked ? batch.openedExpirationDate : '',
-                          })
-                        }
-                      />
-                      Pacote aberto
-                    </label>
+                    <div className="flex items-center justify-between">
+                      <p className="text-xs font-bold text-slate-600">Quantos abertos</p>
+                      <div className="flex items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={() => handleSetOpenCount(batch, openLevelsOf(batch).length - 1)}
+                          aria-label={`Menos um aberto no lote ${index + 1}`}
+                          className="w-8 h-8 rounded-full bg-slate-100 flex items-center justify-center"
+                        >
+                          <Minus className="w-3.5 h-3.5" />
+                        </button>
+                        <span className="text-sm font-bold">{openLevelsOf(batch).length}</span>
+                        <button
+                          type="button"
+                          onClick={() => handleSetOpenCount(batch, openLevelsOf(batch).length + 1)}
+                          aria-label={`Mais um aberto no lote ${index + 1}`}
+                          className="w-8 h-8 rounded-full bg-sky-700 text-white flex items-center justify-center"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                    {openLevelsOf(batch).map((level, i) => (
+                      <label key={i} className="block text-xs font-bold text-slate-600">
+                        Nível do aberto {i + 1}
+                        <select
+                          value={level}
+                          onChange={(e) =>
+                            handleUpdateBatch(batch.id, {
+                              openLevels: openLevelsOf(batch).map((v, j) => (j === i ? e.target.value : v)),
+                            })
+                          }
+                          aria-label={`Nível do aberto ${i + 1} do lote ${index + 1}`}
+                          className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-sm"
+                        >
+                          <option value="">Não informado</option>
+                          {OPEN_LEVELS.map((l) => (
+                            <option key={l.id} value={l.id}>{l.label}</option>
+                          ))}
+                        </select>
+                      </label>
+                    ))}
+                    {batch.isOpened && (
+                      <label className="block text-xs font-bold text-slate-600">
+                        Aberto em (opcional)
+                        <input
+                          type="date"
+                          value={batch.openedAt || ''}
+                          onChange={(e) => handleUpdateBatch(batch.id, { openedAt: e.target.value })}
+                          aria-label={`Aberto em, lote ${index + 1}`}
+                          className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-sm"
+                        />
+                      </label>
+                    )}
                     {batch.isOpened && (
                       <label className="block text-xs font-bold text-slate-600">
                         Validade após aberto
@@ -2194,6 +2592,86 @@ export default function App() {
                   Adicionar lote
                 </button>
               </form>
+            </div>
+          </div>
+        )}
+
+        {/* MODAL DE EXCLUSÃO DE LOCAIS */}
+        {isManagePlacesOpen && (
+          <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50">
+            <div className="w-full max-w-md bg-white rounded-t-3xl sm:rounded-3xl p-5 shadow-2xl max-h-[90vh] overflow-y-auto">
+              <div className="flex items-center justify-between mb-4">
+                <h2 className="text-lg font-bold text-slate-900">Excluir local</h2>
+                <button
+                  type="button"
+                  onClick={() => setIsManagePlacesOpen(false)}
+                  aria-label="Fechar"
+                  className="p-2 rounded-full bg-slate-100 text-slate-500"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+              {categories.length === 1 && (
+                <p className="text-xs text-slate-500 mb-3">É preciso manter ao menos um local.</p>
+              )}
+              <div className="space-y-2">
+                {categories.map((cat) => {
+                  const count = items.filter((i) => placesOf(i).includes(cat.id)).length;
+                  const others = categories.filter((c) => c.id !== cat.id);
+                  return (
+                    <div key={cat.id} className="p-3 rounded-2xl border border-slate-200">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-sm font-bold text-slate-800 min-w-0 truncate">
+                          {cat.label} ({count})
+                        </p>
+                        <button
+                          type="button"
+                          disabled={categories.length === 1}
+                          onClick={() => setCategoryToDelete({ id: cat.id, target: others[0]?.id })}
+                          aria-label={`Excluir local ${cat.label}`}
+                          className="p-2 rounded-xl text-slate-400 hover:text-rose-600 disabled:opacity-30"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                      {categoryToDelete?.id === cat.id && (
+                        <div className="mt-2 space-y-2">
+                          {count > 0 && (
+                            <label className="block text-xs font-bold text-slate-600">
+                              Mover os itens para
+                              <select
+                                value={categoryToDelete.target}
+                                onChange={(e) => setCategoryToDelete({ id: cat.id, target: e.target.value })}
+                                className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-sm"
+                              >
+                                {others.map((c) => (
+                                  <option key={c.id} value={c.id}>{c.label}</option>
+                                ))}
+                              </select>
+                            </label>
+                          )}
+                          <div className="flex gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setCategoryToDelete(null)}
+                              className="flex-1 py-2 rounded-xl text-xs font-bold text-slate-600 bg-slate-100"
+                            >
+                              Cancelar
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleDeleteCategory}
+                              className="flex-1 py-2 rounded-xl text-xs font-bold text-white bg-rose-600"
+                            >
+                              Confirmar exclusão
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           </div>
         )}
