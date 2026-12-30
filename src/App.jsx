@@ -196,6 +196,93 @@ const getOpenedPackageStatus = (openedExpirationDate) => {
 const placesOf = (item) =>
   item.batches?.length ? [...new Set(item.batches.map((b) => b.category || item.category))] : [item.category];
 
+// --- CONTEÚDO DAS EMBALAGENS ---
+const MEASURES = { g: ['peso', 1], kg: ['peso', 1000], ml: ['volume', 1], L: ['volume', 1000] };
+const LEVEL_FRACTION = { menos: 0.25, metade: 0.5, mais: 0.75 };
+const round3 = (n) => Math.round(n * 1000) / 1000;
+
+const formatAmount = (value, unit) => {
+  let v = value;
+  let u = unit;
+  if ((u === 'L' || u === 'kg') && v > 0 && v < 1) {
+    v *= 1000;
+    u = u === 'L' ? 'ml' : 'g';
+  }
+  return `${round3(v).toLocaleString('pt-BR', { maximumFractionDigits: 3 })} ${u}`;
+};
+
+// Quanto da quantidade do item corresponde a UMA embalagem
+const packAmount = (item, batch) => {
+  const measure = MEASURES[item.unit];
+  if (!measure) return 1;
+  const size = MEASURES[item.packUnit];
+  if (Number(item.packSize) > 0 && size && size[0] === measure[0]) {
+    return round3((Number(item.packSize) * size[1]) / measure[1]);
+  }
+  // sem o conteúdo informado: 1 kg / 1 L; em g e ml o lote inteiro é uma embalagem
+  return measure[1] === 1000 ? 1 : Number(batch.quantity) || 1;
+};
+
+const packsIn = (item, batch) => Math.max(1, Math.ceil(round3(Number(batch.quantity) / packAmount(item, batch))));
+
+// O que resta de verdade no lote, descontando o que já saiu das embalagens abertas
+const batchRemaining = (item, batch) => {
+  const size = packAmount(item, batch);
+  let unassigned = Number(batch.quantity);
+  let used = 0;
+  openLevelsOf(batch).forEach((level) => {
+    const content = Math.min(size, unassigned);
+    unassigned -= content;
+    used += content * (1 - (LEVEL_FRACTION[level] ?? 1));
+  });
+  return round3(Number(batch.quantity) - used);
+};
+
+const remainingOf = (item) =>
+  item.batches?.length
+    ? round3(item.batches.reduce((sum, b) => sum + batchRemaining(item, b), 0))
+    : Number(item.quantity);
+
+// "2,5 frasco (2,5 L)" quando o conteúdo de cada frasco é conhecido
+const describeAmount = (item, value) => {
+  const base = formatAmount(value, item.unit);
+  if (MEASURES[item.unit] || !(Number(item.packSize) > 0)) return base;
+  return `${base} (${formatAmount(value * Number(item.packSize), item.packUnit || 'ml')})`;
+};
+
+function PackSizeField({ unit, size, sizeUnit, onChange }) {
+  const measure = MEASURES[unit];
+  const options = Object.keys(MEASURES).filter((u) => !measure || MEASURES[u][0] === measure[0]);
+  const current = options.includes(sizeUnit) ? sizeUnit : measure ? unit : 'ml';
+  return (
+    <div>
+      <p className="text-xs font-bold text-slate-600 mb-1">Conteúdo de cada embalagem (opcional)</p>
+      <div className="flex gap-2">
+        <input
+          type="number"
+          step="any"
+          min="0"
+          value={size ?? ''}
+          onChange={(e) => onChange(e.target.value, current)}
+          placeholder="Ex: 1"
+          aria-label="Conteúdo de cada embalagem"
+          className="flex-1 min-w-0 px-3 py-2 rounded-xl border border-slate-300 bg-white text-sm"
+        />
+        <select
+          value={current}
+          onChange={(e) => onChange(size ?? '', e.target.value)}
+          aria-label="Unidade do conteúdo"
+          className="px-3 py-2 rounded-xl border border-slate-300 bg-white text-sm"
+        >
+          {options.map((u) => (
+            <option key={u} value={u}>{u}</option>
+          ))}
+        </select>
+      </div>
+    </div>
+  );
+}
+
 // --- PACOTES ABERTOS ---
 // Cada posição de openLevels é uma embalagem aberta do lote, com o seu nível.
 const OPEN_LEVELS = [
@@ -211,7 +298,16 @@ const openSummary = (item) => {
   const opened = batches.filter((b) => b.isOpened);
   if (!opened.length) return null;
   const levels = opened.flatMap(openLevelsOf);
-  const names = levels.map((id) => OPEN_LEVELS.find((l) => l.id === id)?.label.toLowerCase()).filter(Boolean);
+  const showContent = MEASURES[item.unit] || Number(item.packSize) > 0;
+  const names = opened.flatMap((b) =>
+    openLevelsOf(b).map((id, i) => {
+      const label = OPEN_LEVELS.find((l) => l.id === id)?.label.toLowerCase();
+      if (!label || !showContent) return label;
+      const size = packAmount(item, b);
+      const content = Math.min(size, Number(b.quantity) - i * size);
+      return `${label}: ${describeAmount(item, content * LEVEL_FRACTION[id])}`;
+    })
+  ).filter(Boolean);
   const openedAt = opened.map((b) => b.openedAt).filter(Boolean).sort()[0];
   return [
     `${levels.length} ${levels.length === 1 ? 'aberto' : 'abertos'}`,
@@ -269,6 +365,82 @@ const describeChange = (before, after) => {
 
   if (!parts.length) return null;
   return parts.length > 3 ? `${parts.slice(0, 3).join('. ')} e mais ${parts.length - 3} alterações` : parts.join('. ');
+};
+
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+// Registra só o que mudou, para poder desfazer uma ação sem mexer nas outras
+const diffById = (before, after) => {
+  const olds = new Map(before.map((x) => [x.id, x]));
+  const news = new Map(after.map((x) => [x.id, x]));
+  return [...new Set([...olds.keys(), ...news.keys()])]
+    .filter((id) => !same(olds.get(id), news.get(id)))
+    .map((id) => ({ id, before: olds.get(id) || null, after: news.get(id) || null, index: before.findIndex((x) => x.id === id) }));
+};
+
+const makeEntry = (before, after, text, id) => ({
+  id,
+  text,
+  items: diffById(before.items, after.items),
+  categories: diffById(before.categories, after.categories),
+  listed: after.manualShoppingIds.filter((x) => !before.manualShoppingIds.includes(x)),
+  unlisted: before.manualShoppingIds.filter((x) => !after.manualShoppingIds.includes(x)),
+});
+
+// Volta cada campo que a ação mudou; o que foi mudado depois é preservado.
+// Quantidades alteradas depois recebem só a diferença da ação desfeita.
+const revertFields = (current, before, after) => {
+  const result = { ...current };
+  for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+    if (key === 'batches' || same(before[key], after[key])) continue;
+    if (same(current[key], after[key])) result[key] = before[key];
+    else if (key === 'quantity') {
+      result[key] = Math.max(0, Math.round((Number(current[key]) - (Number(after[key]) - Number(before[key]))) * 1000) / 1000);
+    }
+  }
+  return result;
+};
+
+const revertBatches = (current, before, after) => {
+  const find = (list, id) => list.find((b) => b.id === id);
+  const result = [];
+  current.forEach((batch) => {
+    const old = find(before, batch.id);
+    const changed = find(after, batch.id);
+    if (!changed) result.push(batch);
+    else if (old) result.push(revertFields(batch, old, changed));
+    else {
+      // lote criado pela ação: sai, a não ser que tenha recebido mais unidades depois
+      const extra = Math.round((Number(batch.quantity) - Number(changed.quantity)) * 1000) / 1000;
+      if (extra > 0) result.push({ ...batch, quantity: extra });
+    }
+  });
+  before.forEach((old) => {
+    if (find(current, old.id)) return;
+    const changed = find(after, old.id);
+    // lote que a ação removeu (ou que ela reduziu e depois acabou)
+    if (!changed) result.push(old);
+    else if (Number(old.quantity) > Number(changed.quantity)) {
+      result.push({ ...old, quantity: Math.round((old.quantity - changed.quantity) * 1000) / 1000 });
+    }
+  });
+  return result;
+};
+
+const loadHistory = () => {
+  try {
+    const saved = JSON.parse(localStorage.getItem(HISTORY_KEY)) || [];
+    if (!saved.some((e) => e.state)) return saved;
+    // converte o histórico da versão anterior
+    const now = {
+      items: JSON.parse(localStorage.getItem(STORAGE_KEY)),
+      categories: JSON.parse(localStorage.getItem(CATEGORIES_STORAGE_KEY)),
+      manualShoppingIds: JSON.parse(localStorage.getItem(MANUAL_SHOPPING_KEY)) || [],
+    };
+    return saved.map((e, i) => makeEntry(e.state, saved[i + 1]?.state || now, e.text, `antigo-${i}`));
+  } catch {
+    return [];
+  }
 };
 
 const sortItems = (list, keys, getCategoryMeta) => {
@@ -400,7 +572,8 @@ export default function App() {
 
   // Estado de confirmação de exclusão (sem usar window.confirm)
   const [deleteConfirmId, setDeleteConfirmId] = useState(null);
-  const [isUndoOpen, setIsUndoOpen] = useState(false);
+  const [undoStep, setUndoStep] = useState(null); // null | 'escolher' | 'confirmar'
+  const [undoSelected, setUndoSelected] = useState([]);
   const [isPlacesListOpen, setIsPlacesListOpen] = useState(false);
   const [stockSortKeys, setStockSortKeys] = useState([]);
   const [moveForm, setMoveForm] = useState({});
@@ -499,13 +672,7 @@ export default function App() {
   }, [syncUrl]);
 
   // Guarda o estado anterior a cada alteração (até 20 passos)
-  const [history, setHistory] = useState(() => {
-    try {
-      return JSON.parse(localStorage.getItem(HISTORY_KEY)) || [];
-    } catch {
-      return [];
-    }
-  });
+  const [history, setHistory] = useState(loadHistory);
   const lastState = useRef({ items, categories, manualShoppingIds });
 
   useEffect(() => {
@@ -514,7 +681,10 @@ export default function App() {
     if (before.items === items && before.categories === categories && before.manualShoppingIds === manualShoppingIds) return;
     lastState.current = after;
     const text = describeChange(before, after);
-    if (text) setHistory((prev) => [...prev, { text, state: before }].slice(-20));
+    if (!text) return;
+    const time = new Date().toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+    const entry = { ...makeEntry(before, after, text, `${Date.now()}-${Math.random()}`), time };
+    setHistory((prev) => [...prev, entry].slice(-30));
   }, [items, categories, manualShoppingIds]);
 
   useEffect(() => {
@@ -525,20 +695,65 @@ export default function App() {
     }
   }, [history]);
 
-  const handleUndoLast = () => {
-    const entry = history[history.length - 1];
-    if (!entry) return;
-    lastState.current = entry.state;
-    setItems(entry.state.items);
-    setCategories(entry.state.categories);
-    setManualShoppingIds(entry.state.manualShoppingIds);
+  const openUndo = () => {
+    if (!history.length) return showToast('Não há alterações para voltar.', 'error');
+    setUndoSelected([]);
+    setUndoStep('escolher');
+  };
+
+  const handleUndoSelected = () => {
+    const state = { items, categories, manualShoppingIds };
+    const blocked = [];
+    const done = [];
+    // da mais recente para a mais antiga
+    [...history].reverse().filter((e) => undoSelected.includes(e.id)).forEach((entry) => {
+      let nextCats = [...state.categories];
+      entry.categories.forEach(({ id, before, after, index }) => {
+        const at = nextCats.findIndex((c) => c.id === id);
+        if (!before && at >= 0) nextCats.splice(at, 1);
+        else if (before && !after && at < 0) nextCats.splice(index, 0, before);
+      });
+      let nextItems = [...state.items];
+      entry.items.forEach(({ id, before, after, index }) => {
+        const at = nextItems.findIndex((i) => i.id === id);
+        if (!before) {
+          if (at >= 0) nextItems.splice(at, 1);
+        } else if (!after) {
+          if (at < 0) nextItems.splice(index, 0, before);
+        } else if (at >= 0) {
+          const current = nextItems[at];
+          const merged = revertFields(current, before, after);
+          const batches = revertBatches(getItemBatches(current), getItemBatches(before), getItemBatches(after));
+          nextItems[at] = same(batches, getItemBatches(current)) ? merged : syncItemFromBatches(merged, batches);
+        }
+      });
+      // um local criado não pode sair se ainda houver itens nele
+      const ids = new Set(nextCats.map((c) => c.id));
+      if (!nextCats.length || nextItems.some((i) => placesOf(i).some((place) => !ids.has(place)))) {
+        blocked.push(entry.id);
+        return;
+      }
+      state.items = nextItems;
+      state.categories = nextCats;
+      state.manualShoppingIds = [
+        ...state.manualShoppingIds.filter((x) => !entry.listed.includes(x)),
+        ...entry.unlisted.filter((x) => !state.manualShoppingIds.includes(x)),
+      ];
+      done.push(entry.id);
+    });
+
+    lastState.current = state;
+    setItems(state.items);
+    setCategories(state.categories);
+    setManualShoppingIds(state.manualShoppingIds);
     setRecentPurchases((prev) =>
-      prev.filter((r) => entry.state.items.find((i) => i.id === r.itemId)?.batches?.some((b) => b.id === r.recordId))
+      prev.filter((r) => state.items.find((i) => i.id === r.itemId)?.batches?.some((b) => b.id === r.recordId))
     );
     setSelectedCategory('todos');
-    setHistory((prev) => prev.slice(0, -1));
-    setIsUndoOpen(false);
-    showToast('Última alteração desfeita.');
+    setHistory((prev) => prev.filter((e) => !done.includes(e.id)));
+    setUndoStep(null);
+    if (blocked.length) showToast('Um local não foi removido porque ainda tem itens.', 'error');
+    else showToast(done.length === 1 ? 'Alteração desfeita.' : `${done.length} alterações desfeitas.`);
   };
 
   // Abre o Drive; ao voltar para o app, o link de pasta copiado vai para o campo
@@ -730,7 +945,7 @@ export default function App() {
     if (batches?.length) {
       batches = batches.map((b) => {
         if (!b.isOpened) return b;
-        const max = Math.max(1, Math.ceil(Number(b.quantity)));
+        const max = packsIn(item, b);
         return { ...b, openLevels: openLevelsOf(b).slice(0, max) };
       });
       const places = new Set(batches.map((b) => b.category || item.category));
@@ -750,9 +965,7 @@ export default function App() {
       };
     }
 
-    const totalQty = Math.round(
-      batches.reduce((sum, b) => sum + Number(b.quantity || 0), 0) * 100
-    ) / 100;
+    const totalQty = round3(batches.reduce((sum, b) => sum + Number(b.quantity || 0), 0));
 
     const validDates = batches
       .map((b) => b.expiryDate)
@@ -784,19 +997,20 @@ export default function App() {
     const qty = Number(item.quantity || 0);
     if (qty <= 0) return [];
     const list = [];
-    if (item.hasOpenedPackage && qty >= 1) {
+    const onePack = packAmount(item, { quantity: qty });
+    if (item.hasOpenedPackage && qty >= onePack) {
       list.push({
         id: `${item.id}-b1`,
-        quantity: 1,
+        quantity: onePack,
         expiryDate: item.expiryDate || '',
         isOpened: true,
         openedExpirationDate: item.openedExpirationDate || '',
         openedAt: item.openedAt || '',
       });
-      if (qty > 1) {
+      if (qty > onePack) {
         list.push({
           id: `${item.id}-b2`,
-          quantity: Math.round((qty - 1) * 100) / 100,
+          quantity: round3(qty - onePack),
           expiryDate: item.expiryDate || '',
           isOpened: false,
           openedExpirationDate: '',
@@ -886,7 +1100,7 @@ export default function App() {
   };
 
   const handleSetOpenCount = (batch, count) => {
-    const max = Math.ceil(Number(batch.quantity));
+    const max = packsIn(selectedProduct, batch);
     if (count > max) return showToast('Todas as embalagens deste lote já estão abertas.', 'error');
     const levels = openLevelsOf(batch);
     const openLevels = Array.from({ length: Math.max(0, count) }, (_, i) => levels[i] || '');
@@ -900,11 +1114,11 @@ export default function App() {
   // O que pode sair de um lote: uma embalagem aberta específica ou uma quantidade de fechadas
   const getMoveChoice = (batch) => {
     const levels = openLevelsOf(batch);
-    const closed = Math.max(0, Math.round((Number(batch.quantity) - levels.length) * 100) / 100);
+    const closed = Math.max(0, round3(Number(batch.quantity) - levels.length * packAmount(selectedProduct, batch)));
     const saved = moveForm[batch.id] || {};
     let what = saved.what ?? (levels.length ? '0' : 'closed');
     if (what === 'closed' ? closed <= 0 : levels[Number(what)] === undefined) what = levels.length ? '0' : 'closed';
-    return { ...saved, levels, closed, what, qty: saved.qty ?? Math.min(1, closed) };
+    return { ...saved, levels, closed, what, qty: saved.qty ?? Math.min(packAmount(selectedProduct, batch), closed) };
   };
 
   const handleMoveBatch = (batchId) => {
@@ -913,7 +1127,11 @@ export default function App() {
     const { to, what, qty, levels, closed } = getMoveChoice(batch);
     if (!to) return showToast('Escolha o local de destino.', 'error');
     const opened = what !== 'closed';
-    const amount = opened ? Math.min(1, Number(batch.quantity)) : Math.round(Number(qty) * 100) / 100;
+    const size = packAmount(selectedProduct, batch);
+    // a última embalagem aberta do lote pode ser menor que as outras
+    const amount = opened
+      ? Math.min(size, round3(Number(batch.quantity) - Number(what) * size))
+      : round3(Number(qty));
     if (!(amount > 0 && (opened || amount <= closed))) return showToast('Quantidade inválida para este lote.', 'error');
 
     const movedLevels = opened ? [levels[Number(what)]] : [];
@@ -925,14 +1143,14 @@ export default function App() {
       ...(list.length ? {} : { openedExpirationDate: '', openedAt: '' }),
     });
     const moved = withOpened({ ...batch, id: `mov-${Date.now()}`, quantity: amount, category: to }, movedLevels);
-    const left = Math.round((Number(batch.quantity) - amount) * 100) / 100;
+    const left = round3(Number(batch.quantity) - amount);
     const updated = batches.flatMap((b) => {
       if (b.id !== batchId) return [b];
       return left > 0 ? [withOpened({ ...b, quantity: left }, keptLevels), moved] : [moved];
     });
     setItems((prev) => prev.map((it) => (it.id === selectedProduct.id ? syncItemFromBatches(it, updated) : it)));
     setMoveForm({});
-    showToast(`${amount} ${selectedProduct.unit} movido(s) para ${getCategoryMeta(to).label}.`);
+    showToast(`${describeAmount(selectedProduct, batchRemaining(selectedProduct, moved))} para ${getCategoryMeta(to).label}.`);
   };
 
   const handleDeleteCategory = () => {
@@ -967,7 +1185,7 @@ export default function App() {
 
   // --- CÁLCULOS E MÉTRICAS ---
   const lowStockItems = useMemo(
-    () => items.filter((item) => Number(item.quantity) <= Number(item.minQuantity)),
+    () => items.filter((item) => remainingOf(item) <= Number(item.minQuantity)),
     [items]
   );
 
@@ -1061,6 +1279,8 @@ export default function App() {
       hasOpenedPackage: Boolean(item.hasOpenedPackage),
       openedExpirationDate: item.openedExpirationDate || '',
       openedAt: item.openedAt || item.batches?.find((b) => b.isOpened)?.openedAt || '',
+      packSize: item.packSize ?? '',
+      packUnit: item.packUnit || '',
     });
     setIsModalOpen(true);
   };
@@ -1082,6 +1302,8 @@ export default function App() {
       hasOpenedPackage: Boolean(formData.hasOpenedPackage),
       openedExpirationDate: formData.hasOpenedPackage ? formData.openedExpirationDate : '',
       openedAt: formData.hasOpenedPackage ? formData.openedAt || '' : '',
+      packSize: formData.packSize || '',
+      packUnit: formData.packUnit || '',
     };
 
     if (editingItem) {
@@ -1326,8 +1548,8 @@ export default function App() {
                 <Cloud className="w-4 h-4" />
               </button>
               <button
-                onClick={() => (history.length ? setIsUndoOpen(true) : showToast('Não há alterações para voltar.', 'error'))}
-                title="Voltar um passo" aria-label="Voltar um passo"
+                onClick={openUndo}
+                title="Desfazer alterações" aria-label="Desfazer alterações"
                 className="p-2.5 rounded-full bg-white text-slate-500 hover:text-teal-700 hover:bg-teal-50 border border-slate-200/80 transition-colors active:scale-95"
               >
                 <RotateCcw className="w-4 h-4" />
@@ -1390,7 +1612,7 @@ export default function App() {
                   {categories.map((cat) => {
                     const Icon = getCategoryIcon(cat);
                     const catItems = items.filter((i) => placesOf(i).includes(cat.id));
-                    const catLow = catItems.filter((i) => Number(i.quantity) <= Number(i.minQuantity)).length;
+                    const catLow = catItems.filter((i) => remainingOf(i) <= Number(i.minQuantity)).length;
 
                     return (
                       <button
@@ -1587,7 +1809,7 @@ export default function App() {
                     const local = atPlace(item, selectedCategory);
                     const cat = getCategoryMeta(item.category);
                     const CatIcon = getCategoryIcon(cat);
-                    const isLow = Number(item.quantity) <= Number(item.minQuantity);
+                    const isLow = remainingOf(item) <= Number(item.minQuantity);
                     const isZero = Number(item.quantity) === 0;
                     const days = getDaysUntilExpiry(item.expiryDate);
                     const isExpiring = days !== null && days <= 10;
@@ -1665,8 +1887,13 @@ export default function App() {
                         {/* Linha inferior: Validade + Controle +/- rápido */}
                         <div className="flex items-center justify-between mt-3.5 pt-3 border-t border-slate-100">
                           <div className="flex items-center gap-1.5 text-xs">
+                            {!MEASURES[item.unit] && Number(item.packSize) > 0 && (
+                              <span className="font-bold text-teal-700">
+                                {formatAmount(remainingOf(local) * Number(item.packSize), item.packUnit || 'ml')}
+                              </span>
+                            )}
                             {local.quantity !== item.quantity && (
-                              <span className="font-bold text-slate-600">Total: {item.quantity}</span>
+                              <span className="font-bold text-slate-600">Total: {formatAmount(remainingOf(item), item.unit)}</span>
                             )}
                             <Calendar className={`w-3.5 h-3.5 ${isExpiring ? 'text-rose-500' : 'text-slate-400'}`} />
                             <span className={isExpiring ? 'text-rose-600 font-semibold' : 'text-slate-500'}>
@@ -1691,7 +1918,7 @@ export default function App() {
                               <Minus className="w-3.5 h-3.5" />
                             </button>
                             <span className="min-w-[3.2rem] text-center text-xs font-bold text-slate-800">
-                              {local.quantity} <span className="font-medium text-slate-500">{item.unit}</span>
+                              {formatAmount(remainingOf(local), item.unit)}
                             </span>
                             <button
                               onClick={() => handleQuickAdjust(item.id, 1)}
@@ -1786,7 +2013,7 @@ export default function App() {
                                     : 'text-amber-700 font-semibold'
                                 }
                               >
-                                {item.quantity} {item.unit}
+                                {describeAmount(item, remainingOf(item))}
                               </span>{' '}
                               (Mín: {item.minQuantity})
                             </p>
@@ -2069,6 +2296,13 @@ export default function App() {
                   </div>
                 </div>
 
+                <PackSizeField
+                  unit={formData.unit}
+                  size={formData.packSize}
+                  sizeUnit={formData.packUnit}
+                  onChange={(packSize, packUnit) => setFormData((prev) => ({ ...prev, packSize, packUnit }))}
+                />
+
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1.5">
                     Data de validade (Opcional)
@@ -2191,7 +2425,7 @@ export default function App() {
                   <p className="text-xs text-slate-500 mt-0.5">
                     {getCategoryMeta(purchaseItem.category).label} • Atual:{' '}
                     <span className="font-semibold text-slate-700">
-                      {purchaseItem.quantity} {purchaseItem.unit}
+                      {describeAmount(purchaseItem, remainingOf(purchaseItem))}
                     </span>{' '}
                     (Mín: {purchaseItem.minQuantity})
                   </p>
@@ -2398,7 +2632,7 @@ export default function App() {
                       <span className="min-w-0">
                         <span className="block text-sm font-bold text-slate-800 truncate">{item.name}</span>
                         <span className="block text-[11px] text-slate-500">
-                          {getCategoryMeta(item.category).shortLabel} • Atual: {item.quantity} {item.unit}
+                          {getCategoryMeta(item.category).shortLabel} • Atual: {describeAmount(item, remainingOf(item))}
                         </span>
                       </span>
                       <Plus className="w-4 h-4 text-teal-700 shrink-0" />
@@ -2459,8 +2693,8 @@ export default function App() {
                       {placesOf(item).map((id) => getCategoryMeta(id).label).join(', ')}
                     </span>
                     <span className="block text-xs text-slate-600">
-                      Atual: {atPlace(item, listPlace).quantity} {item.unit}
-                      {atPlace(item, listPlace).quantity !== item.quantity ? ` neste local (total ${item.quantity})` : ''} • Mín: {item.minQuantity}
+                      Atual: {describeAmount(item, remainingOf(atPlace(item, listPlace)))}
+                      {atPlace(item, listPlace).quantity !== item.quantity ? ` neste local (total ${describeAmount(item, remainingOf(item))})` : ''} • Mín: {item.minQuantity}
                     </span>
                     <span className="block text-xs text-slate-500">
                       {item.expiryDate ? `Val: ${formatDateBR(item.expiryDate)}` : 'Sem validade'}
@@ -2498,19 +2732,56 @@ export default function App() {
           </div>
         )}
 
-        {/* CONFIRMAÇÃO DE VOLTAR UM PASSO */}
-        {isUndoOpen && history.length > 0 && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-6 bg-slate-900/50">
-            <div role="alertdialog" className="w-full max-w-xs bg-white rounded-3xl p-5 shadow-2xl">
-              <h2 className="text-lg font-bold text-slate-900">Voltar um passo?</h2>
-              <p className="text-xs font-bold text-slate-500 mt-2">Será desfeito:</p>
-              <p className="text-sm text-slate-700 mt-1">{history[history.length - 1].text}</p>
-              <div className="flex gap-2.5 mt-5">
-                <button type="button" onClick={() => setIsUndoOpen(false)} className="flex-1 py-3 rounded-xl font-bold text-sm text-slate-600 bg-slate-100">
-                  Cancelar
+        {/* DESFAZER ALTERAÇÕES ESCOLHIDAS */}
+        {undoStep && (
+          <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50">
+            <div role="dialog" aria-label="Desfazer alterações" className="w-full max-w-md bg-white rounded-t-3xl sm:rounded-3xl p-5 shadow-2xl max-h-[85vh] flex flex-col">
+              <h2 className="text-lg font-bold text-slate-900">
+                {undoStep === 'escolher' ? 'O que deseja desfazer?' : 'Confirmar?'}
+              </h2>
+              <p className="text-xs text-slate-500 mt-1 mb-3">
+                {undoStep === 'escolher' ? 'Marque só o que quer voltar. As mais recentes aparecem primeiro.' : 'Será desfeito:'}
+              </p>
+              <div className="overflow-y-auto space-y-2">
+                {[...history]
+                  .reverse()
+                  .filter((e) => undoStep === 'escolher' || undoSelected.includes(e.id))
+                  .map((entry) => (
+                    <label key={entry.id} className="flex items-start gap-3 p-3 rounded-2xl border border-slate-200">
+                      {undoStep === 'escolher' && (
+                        <input
+                          type="checkbox"
+                          checked={undoSelected.includes(entry.id)}
+                          onChange={(e) =>
+                            setUndoSelected((prev) =>
+                              e.target.checked ? [...prev, entry.id] : prev.filter((id) => id !== entry.id)
+                            )
+                          }
+                          className="mt-1 w-5 h-5 shrink-0"
+                        />
+                      )}
+                      <span className="min-w-0">
+                        <span className="block text-sm text-slate-800">{entry.text}</span>
+                        {entry.time && <span className="block text-[11px] text-slate-500">{entry.time}</span>}
+                      </span>
+                    </label>
+                  ))}
+              </div>
+              <div className="flex gap-2.5 mt-4">
+                <button
+                  type="button"
+                  onClick={() => setUndoStep(undoStep === 'confirmar' ? 'escolher' : null)}
+                  className="flex-1 py-3 rounded-xl font-bold text-sm text-slate-600 bg-slate-100"
+                >
+                  {undoStep === 'confirmar' ? 'Voltar' : 'Cancelar'}
                 </button>
-                <button type="button" onClick={handleUndoLast} className="flex-1 py-3 rounded-xl font-bold text-sm text-white bg-teal-700">
-                  Voltar
+                <button
+                  type="button"
+                  disabled={!undoSelected.length}
+                  onClick={() => (undoStep === 'escolher' ? setUndoStep('confirmar') : handleUndoSelected())}
+                  className="flex-1 py-3 rounded-xl font-bold text-sm text-white bg-teal-700 disabled:opacity-40"
+                >
+                  {undoStep === 'escolher' ? `Desfazer (${undoSelected.length})` : 'Confirmar'}
                 </button>
               </div>
             </div>
@@ -2562,7 +2833,7 @@ export default function App() {
                 <div className="min-w-0 pr-2">
                   <h2 className="text-lg font-bold text-slate-900 truncate">{selectedProduct.name}</h2>
                   <p className="text-xs text-slate-500">
-                    Total: {selectedProduct.quantity} {selectedProduct.unit}
+                    Total: {describeAmount(selectedProduct, remainingOf(selectedProduct))}
                   </p>
                 </div>
                 <button
@@ -2575,6 +2846,24 @@ export default function App() {
                 </button>
               </div>
 
+              <div className="mb-3">
+                <PackSizeField
+                  unit={selectedProduct.unit}
+                  size={selectedProduct.packSize}
+                  sizeUnit={selectedProduct.packUnit}
+                  onChange={(packSize, packUnit) =>
+                    setItems((prev) =>
+                      prev.map((it) => {
+                        if (it.id !== selectedProduct.id) return it;
+                        // fixa os lotes antes de mudar o tamanho da embalagem
+                        const updated = { ...it, packSize, packUnit };
+                        return it.batches?.length ? syncItemFromBatches(updated, it.batches) : updated;
+                      })
+                    )
+                  }
+                />
+              </div>
+
               <div className="space-y-3">
                 {getItemBatches(selectedProduct).length === 0 && (
                   <p className="text-sm text-slate-500 text-center py-3">Nenhum lote em estoque.</p>
@@ -2583,7 +2872,7 @@ export default function App() {
                   <div key={batch.id} className="p-3 rounded-2xl border border-slate-200 space-y-2">
                     <div className="flex items-center justify-between">
                       <p className="text-sm font-bold text-slate-800">
-                        Lote {index + 1}: {batch.quantity} {selectedProduct.unit}
+                        Lote {index + 1}: {describeAmount(selectedProduct, batchRemaining(selectedProduct, batch))}
                       </p>
                       <button
                         type="button"
@@ -2594,6 +2883,7 @@ export default function App() {
                         <Trash2 className="w-4 h-4" />
                       </button>
                     </div>
+                    <p className="text-[11px] text-slate-500">Quantidade do lote (abertos contam como cheios)</p>
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
@@ -2642,10 +2932,15 @@ export default function App() {
                               >
                                 {choice.levels.map((level, i) => (
                                   <option key={i} value={String(i)}>
-                                    1 aberto ({OPEN_LEVELS.find((l) => l.id === level)?.label.toLowerCase() || 'nível não informado'})
+                                    1 aberto ({OPEN_LEVELS.find((l) => l.id === level)?.label.toLowerCase() || 'nível não informado'}
+                                    {MEASURES[selectedProduct.unit] || Number(selectedProduct.packSize) > 0
+                                      ? `: ${describeAmount(selectedProduct, Math.min(packAmount(selectedProduct, batch), batch.quantity) * (LEVEL_FRACTION[level] ?? 1))}`
+                                      : ''})
                                   </option>
                                 ))}
-                                {choice.closed > 0 && <option value="closed">Fechados ({choice.closed} no lote)</option>}
+                                {choice.closed > 0 && (
+                                  <option value="closed">Fechados ({describeAmount(selectedProduct, choice.closed)} no lote)</option>
+                                )}
                               </select>
                             </label>
                             {choice.what === 'closed' && (
